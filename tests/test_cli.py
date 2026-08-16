@@ -137,3 +137,63 @@ def test_cli_run_invalid_yaml(tmp_path: Path):
     result = runner.invoke(app, ["run", str(scenario)])
     assert result.exit_code == 1
     assert "Validation Errors" in result.stdout
+
+
+FULL_SCENARIO_YAML = """
+test_case:
+  id: "TC_CLI_RUN_001"
+  title: "CLI Full Run Execution Test"
+  scope: "UNIT"
+  sut:
+    type: "SINGLE_COMPONENT"
+    component: "MMTEL"
+    host: "127.0.0.1"
+    sip_port: 5080
+  topology:
+    emulated_nodes:
+      - name: "UE_A"
+        type: "SIP_CLIENT"
+        ip: "127.0.0.1"
+        port: 5060
+      - name: "HSS_STUB"
+        type: "DIAMETER_SERVER"
+        ip: "127.0.0.1"
+        port: 13875
+  scenario:
+    - step: 1
+      actor: "UE_A"
+      action: "send request"
+      protocol: "SIP"
+      type: "INVITE"
+      destination: "sut"
+    - step: 2
+      actor: "HSS_STUB"
+      action: "receive request"
+      protocol: "DIAMETER"
+      type: "UDR"
+    - step: 3
+      actor: "HSS_STUB"
+      action: "send response"
+      protocol: "DIAMETER"
+      type: "UDA"
+      avps:
+        Result-Code: 2001
+"""
+
+
+def test_cli_run_full_execution(tmp_path: Path):
+    scenario = tmp_path / "full_scenario.yaml"
+    scenario.write_text(FULL_SCENARIO_YAML, encoding="utf-8")
+    report_dir = tmp_path / "report_out"
+    result = runner.invoke(app, ["run", str(scenario), "--report-dir", str(report_dir)])
+    assert result.exit_code == 0
+    assert "completed successfully" in result.stdout
+    assert "Allocating network ports" in result.stdout
+    assert "Compiling protocol test artifacts" in result.stdout
+
+    # Verify report artifacts
+    assert (report_dir / "call_flow.md").is_file()
+    assert (report_dir / "summary.json").is_file()
+    assert (report_dir / "sipp" / "UE_A.xml").is_file()
+    assert (report_dir / "seagull" / "seagull_TC_CLI_RUN_001.xml").is_file()
+

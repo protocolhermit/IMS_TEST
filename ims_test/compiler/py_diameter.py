@@ -7,6 +7,9 @@ from ims_test.dsl.models import ActionType, AVPAssignment, ProtocolType, Scenari
 
 logger = logging.getLogger(__name__)
 
+# Max Diameter message size (64 KiB buffer boundary)
+MAX_DIAMETER_MSG_SIZE = 65535
+
 # Standard & 3GPP Command Codes
 COMMAND_CODES = {
     # RFC 6733 Base
@@ -291,6 +294,8 @@ class DiameterMessage:
 
         version = raw[0]
         length = int.from_bytes(raw[1:4], "big")
+        if length < 20 or length > MAX_DIAMETER_MSG_SIZE:
+            raise ValueError(f"Diameter message length {length} out of bounds (20-{MAX_DIAMETER_MSG_SIZE})")
         flags = raw[4]
         cmd_code = int.from_bytes(raw[5:8], "big")
         app_id = int.from_bytes(raw[8:12], "big")
@@ -344,6 +349,14 @@ class AsyncDiameterServer:
                 app_id = int.from_bytes(header[8:12], "big")
                 hbh = int.from_bytes(header[12:16], "big")
                 ete = int.from_bytes(header[16:20], "big")
+
+                if length < 20 or length > MAX_DIAMETER_MSG_SIZE:
+                    logger.warning(
+                        "Diameter message length %d out of bounds (20-%d), dropping connection",
+                        length,
+                        MAX_DIAMETER_MSG_SIZE,
+                    )
+                    break
 
                 body_len = max(0, length - 20)
                 body = b""

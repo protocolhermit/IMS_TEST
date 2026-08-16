@@ -335,3 +335,38 @@ async def test_diameter_server_fragmented_stream_handling():
 
     await server.stop()
 
+
+def test_diameter_message_max_length_parse_validation():
+    # Length > MAX_DIAMETER_MSG_SIZE (65535)
+    oversized_hdr = (1).to_bytes(1, "big") + (70000).to_bytes(3, "big") + b"\x80\x00\x01\x32" + b"\x00" * 12
+    with pytest.raises(ValueError, match="out of bounds"):
+        DiameterMessage.parse(oversized_hdr)
+
+    # Length < 20
+    undersized_hdr = (1).to_bytes(1, "big") + (15).to_bytes(3, "big") + b"\x80\x00\x01\x32" + b"\x00" * 12
+    with pytest.raises(ValueError, match="out of bounds"):
+        DiameterMessage.parse(undersized_hdr)
+
+
+@pytest.mark.asyncio
+async def test_diameter_server_out_of_bounds_length_handling():
+    tc = load_yaml_scenario(SAMPLE_DIAMETER_YAML)
+    server = AsyncDiameterServer("127.0.0.1", 13874, tc)
+    await server.start()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", 13874)
+    # Send header with invalid length (e.g. 70000 > MAX_DIAMETER_MSG_SIZE)
+    invalid_hdr = (1).to_bytes(1, "big") + (70000).to_bytes(3, "big") + b"\x80\x00\x01\x32" + b"\x00" * 12
+    writer.write(invalid_hdr)
+    await writer.drain()
+
+    # Server should drop connection safely without raising uncaught exceptions
+    data = await reader.read(100)
+    assert data == b""  # Connection closed / EOF received
+
+    writer.close()
+    await writer.wait_closed()
+    assert server.is_running
+    await server.stop()
+
+

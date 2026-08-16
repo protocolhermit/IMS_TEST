@@ -245,3 +245,20 @@ def test_dump_yaml_scenario_and_roundtrip():
         if temp_path.exists():
             temp_path.unlink()
 
+
+def test_load_yaml_non_dict_root_raises_error():
+    with pytest.raises(ValueError, match="Invalid YAML scenario: root must be a mapping/dict"):
+        load_yaml_scenario("- list_item_1\n- list_item_2")
+
+    with pytest.raises(ValueError, match="Invalid YAML scenario: root must be a mapping/dict"):
+        load_yaml_scenario("just a plain string")
+
+    with pytest.raises(ValueError, match="Invalid YAML scenario: root must be a mapping/dict"):
+        load_yaml_scenario("42")
+
+
+def test_load_yaml_non_dict_test_case_field_raises_error():
+    with pytest.raises(ValueError, match="Invalid YAML scenario: root must be a mapping/dict"):
+        load_yaml_scenario("test_case: 'invalid_string_instead_of_dict'")
+
+

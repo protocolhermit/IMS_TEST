@@ -21,7 +21,10 @@ def load_yaml_scenario(source: Union[str, Path]) -> TestCase:
         content = str(source)
 
     data = yaml.safe_load(content)
-    if isinstance(data, dict) and "test_case" in data:
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid YAML scenario: root must be a mapping/dict, got {type(data).__name__}")
+
+    if "test_case" in data:
         if isinstance(data["test_case"], dict):
             merged = dict(data["test_case"])
             for k, v in data.items():
@@ -30,6 +33,8 @@ def load_yaml_scenario(source: Union[str, Path]) -> TestCase:
             data = merged
         else:
             data = data["test_case"]
+            if not isinstance(data, dict):
+                raise ValueError(f"Invalid YAML scenario: root must be a mapping/dict, got {type(data).__name__}")
 
     return TestCase.model_validate(data)
 
