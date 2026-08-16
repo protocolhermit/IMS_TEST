@@ -1,0 +1,56 @@
+test_case:
+  id: "TC_COMPOSITE_CORE_002"
+  title: "Combined Core VoLTE Session Establishment"
+  scope: "SUBSYSTEM"
+  standard_ref: "3GPP TS 24.229"
+  timeout_seconds: 30
+
+sut:
+  type: "COMPOSITE_NODES"
+  components:
+    - name: "P_CSCF"
+      role: "SBC_PROXY"
+      ip: "10.200.1.1"
+      port: 5060
+    - name: "S_CSCF"
+      role: "REGISTRAR_ROUTER"
+      ip: "10.200.1.2"
+      port: 5060
+
+topology:
+  emulated_nodes:
+    - name: "UE_ALICE"
+      type: "SIP_CLIENT"
+      ip: "10.200.1.10"
+      port: 5060
+    - name: "UE_BOB"
+      type: "SIP_CLIENT"
+      ip: "10.200.1.20"
+      port: 5060
+
+scenario:
+  - step: 1
+    actor: "UE_ALICE"
+    action: "send request"
+    protocol: "SIP"
+    type: "INVITE"
+    destination: "sut.P_CSCF"
+  - step: 2
+    actor: "UE_BOB"
+    action: "receive request"
+    protocol: "SIP"
+    type: "INVITE"
+  - step: 3
+    actor: "UE_BOB"
+    action: "send response"
+    protocol: "SIP"
+    type: "200"
+  - step: 4
+    actor: "UE_ALICE"
+    action: "receive response"
+    protocol: "SIP"
+    type: "200"
+
+verifications:
+  - check: "sip_flow_complete"
+    expected_status: "SUCCESS"

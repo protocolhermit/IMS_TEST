@@ -22,7 +22,14 @@ def load_yaml_scenario(source: Union[str, Path]) -> TestCase:
 
     data = yaml.safe_load(content)
     if isinstance(data, dict) and "test_case" in data:
-        data = data["test_case"]
+        if isinstance(data["test_case"], dict):
+            merged = dict(data["test_case"])
+            for k, v in data.items():
+                if k != "test_case" and k not in merged:
+                    merged[k] = v
+            data = merged
+        else:
+            data = data["test_case"]
 
     return TestCase.model_validate(data)
 

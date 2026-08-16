@@ -1,0 +1,70 @@
+test_case:
+  id: "TC_UNIT_MMTEL_CDIV_001"
+  title: "MMTel AS Unit Test - Communication Diversion (CDIV / CFU) over ISC & Sh"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 24.604 / TS 29.328"
+  timeout_seconds: 15
+
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "MMTEL_AS"
+  host: "10.200.1.100"
+  sip_port: 5080
+
+topology:
+  emulated_nodes:
+    - name: "S_CSCF_STUB"
+      type: "SIP_PROXY"
+      ip: "10.200.1.10"
+      port: 5060
+
+    - name: "HSS_SH_STUB"
+      type: "DIAMETER_SERVER"
+      interface: "Sh"
+      ip: "10.200.1.50"
+      port: 3868
+
+scenario:
+  - step: 1
+    actor: "S_CSCF_STUB"
+    action: "send request"
+    protocol: "SIP"
+    type: "INVITE"
+    destination: "sut"
+    headers:
+      Route: "<sip:mmtel@10.200.1.100:5080;lr;mode=orig>"
+      From: "<sip:alice@ims.example.com>;tag=1111"
+      To: "<sip:bob@ims.example.com>"
+      P-Asserted-Identity: "<sip:alice@ims.example.com>"
+      P-Served-User: "<sip:bob@ims.example.com>;sescase=term;regstate=reg"
+
+  - step: 2
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "UDR"
+    assertions:
+      - avp: "Data-Reference"
+        expected: 0
+
+  - step: 3
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "UDA"
+    avps:
+      Result-Code: 2001
+      User-Data: "<CommunicationDiversion><ForwardTo>sip:charlie@ims.example.com</ForwardTo></CommunicationDiversion>"
+
+  - step: 4
+    actor: "S_CSCF_STUB"
+    action: "receive request"
+    protocol: "SIP"
+    type: "INVITE"
+    assertions:
+      - header: "Request-Line"
+        matches: ".*sip:charlie@ims.example.com.*"
+
+verifications:
+  - check: "sip_flow_complete"
+    expected_status: "SUCCESS"
