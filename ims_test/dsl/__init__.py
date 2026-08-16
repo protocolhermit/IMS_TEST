@@ -16,6 +16,9 @@ from .models import (
     TestScope,
 )
 
+from .validator import validate_testcase, DSLValidationError
+from .loader import load_yaml_scenario, dump_yaml_scenario
+
 __all__ = [
     "TestCase",
     "SUTConfig",
@@ -31,4 +34,9 @@ __all__ = [
     "AVPAssignment",
     "VerificationCheck",
     "TestScope",
+    "validate_testcase",
+    "DSLValidationError",
+    "load_yaml_scenario",
+    "dump_yaml_scenario",
 ]
+
