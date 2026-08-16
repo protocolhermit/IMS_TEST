@@ -62,15 +62,16 @@ def _generate_sip_message_content(step: ScenarioStep, actor_name: str) -> str:
 
         # Inject custom or default headers
         hdrs = step.headers or {}
-        if "From" not in hdrs:
+        hdr_keys_lower = {k.lower() for k in hdrs.keys()}
+        if "from" not in hdr_keys_lower:
             lines.append("From: <sip:sipp@[local_ip]:[local_port]>;tag=[pid]SIPpTag00[call_number]")
-        if "To" not in hdrs:
+        if "to" not in hdr_keys_lower:
             lines.append("To: <sip:[service]@[remote_ip]:[remote_port]>")
-        if "Call-ID" not in hdrs:
+        if "call-id" not in hdr_keys_lower:
             lines.append("Call-ID: [call_id]")
-        if "CSeq" not in hdrs:
+        if "cseq" not in hdr_keys_lower:
             lines.append(f"CSeq: 1 {step.type}")
-        if "Contact" not in hdrs:
+        if "contact" not in hdr_keys_lower:
             lines.append("Contact: <sip:sipp@[local_ip]:[local_port]>")
 
         for k, v in hdrs.items():
@@ -78,7 +79,7 @@ def _generate_sip_message_content(step: ScenarioStep, actor_name: str) -> str:
 
         if step.body and "sdp" in step.body:
             sdp_content = step.body["sdp"]
-            if "Content-Type" not in hdrs:
+            if "content-type" not in hdr_keys_lower:
                 lines.append("Content-Type: application/sdp")
             lines.append(f"Content-Length: [len]\n\n{sdp_content}")
         elif step.body and "raw" in step.body:
@@ -102,7 +103,8 @@ def _generate_sip_message_content(step: ScenarioStep, actor_name: str) -> str:
         lines.append("[last_CSeq:]")
 
         hdrs = step.headers or {}
-        if "Contact" not in hdrs:
+        hdr_keys_lower = {k.lower() for k in hdrs.keys()}
+        if "contact" not in hdr_keys_lower:
             lines.append("Contact: <sip:[local_ip]:[local_port]>")
 
         for k, v in hdrs.items():
@@ -110,7 +112,7 @@ def _generate_sip_message_content(step: ScenarioStep, actor_name: str) -> str:
 
         if step.body and "sdp" in step.body:
             sdp_content = step.body["sdp"]
-            if "Content-Type" not in hdrs:
+            if "content-type" not in hdr_keys_lower:
                 lines.append("Content-Type: application/sdp")
             lines.append(f"Content-Length: [len]\n\n{sdp_content}")
         elif step.body and "raw" in step.body:

@@ -2,7 +2,7 @@
 from pathlib import Path
 import pytest
 from ims_test.dsl.loader import load_yaml_scenario
-from ims_test.compiler.sipp import compile_sipp_scenarios, generate_sipp_csv
+from ims_test.compiler import compile_sipp_scenarios, generate_sipp_csv
 
 SAMPLE_SIP_UAC_YAML = """
 test_case:
@@ -260,3 +260,82 @@ def test_generate_sipp_csv(tmp_path: Path):
     assert res.is_file()
     content = res.read_text()
     assert content == "SEQUENTIAL;\nalice;127.0.0.1;5060;\nbob;127.0.0.1;5070;"
+
+
+SAMPLE_CASE_INSENSITIVE_HEADERS_YAML = """
+test_case:
+  id: "TC_SIPP_005"
+  title: "SIP Case-Insensitive Header Overriding"
+  scope: "UNIT"
+  sut:
+    type: "SINGLE_COMPONENT"
+    component: "SUT"
+    host: "127.0.0.1"
+    sip_port: 5080
+  topology:
+    emulated_nodes:
+      - name: "CLIENT_A"
+        type: "SIP_CLIENT"
+        ip: "127.0.0.1"
+        port: 5060
+      - name: "SERVER_B"
+        type: "SIP_CLIENT"
+        ip: "127.0.0.1"
+        port: 5070
+  scenario:
+    - step: 1
+      actor: "CLIENT_A"
+      action: "send request"
+      protocol: "SIP"
+      type: "INVITE"
+      destination: "sut"
+      headers:
+        from: "<sip:custom_alice@ims.example.com>;tag=999"
+        to: "<sip:custom_bob@ims.example.com>"
+        call-id: "custom-call-id-lowercase"
+        cseq: "42 INVITE"
+        contact: "<sip:custom@127.0.0.1:5060>"
+        content-type: "application/sdp"
+      body:
+        sdp: "v=0\\no=alice"
+    - step: 2
+      actor: "SERVER_B"
+      action: "send response"
+      protocol: "SIP"
+      type: "200"
+      headers:
+        contact: "<sip:custom_srv@127.0.0.1:5070>"
+        content-type: "application/sdp"
+      body:
+        sdp: "v=0\\no=bob"
+"""
+
+
+def test_compile_sipp_case_insensitive_headers(tmp_path: Path):
+    tc = load_yaml_scenario(SAMPLE_CASE_INSENSITIVE_HEADERS_YAML)
+    compiled = compile_sipp_scenarios(tc, tmp_path)
+
+    # Verify request headers in CLIENT_A scenario
+    assert "CLIENT_A" in compiled
+    client_a_xml = compiled["CLIENT_A"].read_text()
+    assert "from: <sip:custom_alice@ims.example.com>;tag=999" in client_a_xml
+    assert "From: <sip:sipp@[local_ip]:[local_port]>;tag=[pid]SIPpTag00[call_number]" not in client_a_xml
+    assert "to: <sip:custom_bob@ims.example.com>" in client_a_xml
+    assert "To: <sip:[service]@[remote_ip]:[remote_port]>" not in client_a_xml
+    assert "call-id: custom-call-id-lowercase" in client_a_xml
+    assert "Call-ID: [call_id]" not in client_a_xml
+    assert "cseq: 42 INVITE" in client_a_xml
+    assert "CSeq: 1 INVITE" not in client_a_xml
+    assert "contact: <sip:custom@127.0.0.1:5060>" in client_a_xml
+    assert "Contact: <sip:sipp@[local_ip]:[local_port]>" not in client_a_xml
+    assert "content-type: application/sdp" in client_a_xml
+    assert "Content-Type: application/sdp" not in client_a_xml
+
+    # Verify response headers in SERVER_B scenario
+    assert "SERVER_B" in compiled
+    server_b_xml = compiled["SERVER_B"].read_text()
+    assert "contact: <sip:custom_srv@127.0.0.1:5070>" in server_b_xml
+    assert "Contact: <sip:[local_ip]:[local_port]>" not in server_b_xml
+    assert "content-type: application/sdp" in server_b_xml
+    assert "Content-Type: application/sdp" not in server_b_xml
+
