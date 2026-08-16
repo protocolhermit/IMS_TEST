@@ -1,0 +1,262 @@
+"""Tests for the SIPp XML scenario compiler."""
+from pathlib import Path
+import pytest
+from ims_test.dsl.loader import load_yaml_scenario
+from ims_test.compiler.sipp import compile_sipp_scenarios, generate_sipp_csv
+
+SAMPLE_SIP_UAC_YAML = """
+test_case:
+  id: "TC_SIPP_001"
+  title: "SIP UAC to UAS Call"
+  scope: "UNIT"
+  sut:
+    type: "SINGLE_COMPONENT"
+    component: "SUT"
+    host: "127.0.0.1"
+    sip_port: 5080
+  topology:
+    emulated_nodes:
+      - name: "CLIENT_A"
+        type: "SIP_CLIENT"
+        ip: "127.0.0.1"
+        port: 5060
+  scenario:
+    - step: 1
+      actor: "CLIENT_A"
+      action: "send request"
+      protocol: "SIP"
+      type: "INVITE"
+      destination: "sut"
+      headers:
+        From: "<sip:alice@ims.example.com>;tag=1234"
+        To: "<sip:bob@ims.example.com>"
+    - step: 2
+      actor: "CLIENT_A"
+      action: "receive response"
+      protocol: "SIP"
+      type: "200"
+"""
+
+SAMPLE_SIP_UAS_YAML = """
+test_case:
+  id: "TC_SIPP_002"
+  title: "SIP UAS Listener"
+  scope: "UNIT"
+  sut:
+    type: "SINGLE_COMPONENT"
+    component: "SUT"
+    host: "127.0.0.1"
+    sip_port: 5080
+  topology:
+    emulated_nodes:
+      - name: "SERVER_B"
+        type: "SIP_CLIENT"
+        ip: "127.0.0.1"
+        port: 5070
+  scenario:
+    - step: 1
+      actor: "SERVER_B"
+      action: "receive request"
+      protocol: "SIP"
+      type: "INVITE"
+      assertions:
+        - header: "From"
+          matches: ".*alice.*"
+    - step: 2
+      actor: "SERVER_B"
+      action: "send response"
+      protocol: "SIP"
+      type: "180"
+    - step: 3
+      actor: "SERVER_B"
+      action: "send response"
+      protocol: "SIP"
+      type: "200"
+      headers:
+        Contact: "<sip:bob@127.0.0.1:5070>"
+"""
+
+SAMPLE_MULTI_ACTOR_YAML = """
+test_case:
+  id: "TC_SIPP_003"
+  title: "SIP Multi-Actor Scenario"
+  scope: "SUBSYSTEM"
+  sut:
+    type: "SINGLE_COMPONENT"
+    component: "P_CSCF"
+    host: "127.0.0.1"
+    sip_port: 5060
+  topology:
+    emulated_nodes:
+      - name: "CLIENT_A"
+        type: "SIP_CLIENT"
+        ip: "127.0.0.1"
+        port: 5061
+      - name: "S_CSCF"
+        type: "SIP_PROXY"
+        ip: "127.0.0.1"
+        port: 5062
+      - name: "HSS"
+        type: "DIAMETER_SERVER"
+        ip: "127.0.0.1"
+        port: 3868
+  scenario:
+    - step: 1
+      actor: "CLIENT_A"
+      action: "send request"
+      protocol: "SIP"
+      type: "REGISTER"
+      destination: "P_CSCF"
+      headers:
+        To: "<sip:alice@ims.example.com>"
+        From: "<sip:alice@ims.example.com>;tag=init1"
+    - step: 2
+      actor: "S_CSCF"
+      action: "receive request"
+      protocol: "SIP"
+      type: "REGISTER"
+      assertions:
+        - header: "Path"
+          exists: true
+        - header: "P-Charging-Vector"
+          matches: "icid-value=.*"
+        - header: "To"
+          equals: "<sip:alice@ims.example.com>"
+    - step: 3
+      actor: "S_CSCF"
+      action: "send response"
+      protocol: "SIP"
+      type: "200"
+    - step: 4
+      actor: "CLIENT_A"
+      action: "receive response"
+      protocol: "SIP"
+      type: "200"
+      assertions:
+        - header: "Service-Route"
+          matches: "<sip:orig@scscf.ims.example.com:5060;lr>"
+    - step: 5
+      actor: "CLIENT_A"
+      action: "wait condition"
+      protocol: "SIP"
+      type: "PAUSE"
+      timeout_ms: 1000
+    - step: 6
+      actor: "CLIENT_A"
+      action: "stream audio"
+      protocol: "RTP"
+      type: "PCAP_AUDIO"
+      body:
+        pcap_file: "g711a.pcap"
+"""
+
+SAMPLE_SDP_BODY_YAML = """
+test_case:
+  id: "TC_SIPP_004"
+  title: "SIP with SDP Body"
+  scope: "UNIT"
+  sut:
+    type: "SINGLE_COMPONENT"
+    component: "SUT"
+    host: "127.0.0.1"
+    sip_port: 5080
+  topology:
+    emulated_nodes:
+      - name: "CLIENT_A"
+        type: "SIP_CLIENT"
+        ip: "127.0.0.1"
+        port: 5060
+  scenario:
+    - step: 1
+      actor: "CLIENT_A"
+      action: "send request"
+      protocol: "SIP"
+      type: "INVITE"
+      destination: "sut"
+      body:
+        sdp: "v=0\\no=alice 53655765 2353687637 IN IP[local_ip_type] [local_ip]\\ns=-\\nc=IN IP[media_ip_type] [media_ip]\\nt=0 0\\nm=audio [media_port] RTP/AVP 0\\na=rtpmap:0 PCMU/8000"
+    - step: 2
+      actor: "CLIENT_A"
+      action: "receive response"
+      protocol: "SIP"
+      type: "200"
+"""
+
+
+def test_compile_sipp_uac_xml(tmp_path: Path):
+    tc = load_yaml_scenario(SAMPLE_SIP_UAC_YAML)
+    compiled = compile_sipp_scenarios(tc, tmp_path)
+    assert "CLIENT_A" in compiled
+    xml_path = compiled["CLIENT_A"]
+    assert xml_path.is_file()
+
+    xml_content = xml_path.read_text()
+    assert '<scenario name="CLIENT_A">' in xml_content
+    assert "<send>" in xml_content
+    assert "INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0" in xml_content
+    assert "From: <sip:alice@ims.example.com>;tag=1234" in xml_content
+    assert '<recv response="200"' in xml_content
+
+
+def test_compile_sipp_uas_xml(tmp_path: Path):
+    tc = load_yaml_scenario(SAMPLE_SIP_UAS_YAML)
+    compiled = compile_sipp_scenarios(tc, tmp_path)
+    assert "SERVER_B" in compiled
+    xml_path = compiled["SERVER_B"]
+    assert xml_path.is_file()
+
+    xml_content = xml_path.read_text()
+    assert '<scenario name="SERVER_B">' in xml_content
+    assert '<recv request="INVITE">' in xml_content
+    assert '<ereg regexp=".*alice.*" search_in="hdr" header="From" check_it="true"/>' in xml_content
+    assert "SIP/2.0 180 Ringing" in xml_content
+    assert "SIP/2.0 200 OK" in xml_content
+    assert "Contact: <sip:bob@127.0.0.1:5070>" in xml_content
+
+
+def test_compile_sipp_multi_actor_and_assertions(tmp_path: Path):
+    tc = load_yaml_scenario(SAMPLE_MULTI_ACTOR_YAML)
+    compiled = compile_sipp_scenarios(tc, tmp_path)
+
+    # CLIENT_A and S_CSCF should be compiled, HSS is DIAMETER_SERVER and should not be compiled as SIPp XML
+    assert "CLIENT_A" in compiled
+    assert "S_CSCF" in compiled
+    assert "HSS" not in compiled
+
+    scscf_xml = compiled["S_CSCF"].read_text()
+    assert '<scenario name="S_CSCF">' in scscf_xml
+    assert '<recv request="REGISTER">' in scscf_xml
+    assert '<ereg regexp=".*" search_in="hdr" header="Path" check_it="true"/>' in scscf_xml
+    assert '<ereg regexp="icid-value=.*" search_in="hdr" header="P-Charging-Vector" check_it="true"/>' in scscf_xml
+    assert '<ereg regexp="^<sip:alice@ims\\.example\\.com>$" search_in="hdr" header="To" check_it="true"/>' in scscf_xml
+    assert "SIP/2.0 200 OK" in scscf_xml
+
+    client_a_xml = compiled["CLIENT_A"].read_text()
+    assert '<scenario name="CLIENT_A">' in client_a_xml
+    assert "REGISTER sip:[service]@[remote_ip]:[remote_port] SIP/2.0" in client_a_xml
+    assert '<recv response="200"' in client_a_xml
+    assert '<ereg regexp="<sip:orig@scscf.ims.example.com:5060;lr>" search_in="hdr" header="Service-Route" check_it="true"/>' in client_a_xml
+    assert '<pause milliseconds="1000"/>' in client_a_xml
+    assert '<exec play_pcap_audio="g711a.pcap"/>' in client_a_xml
+
+
+def test_compile_sipp_sdp_body(tmp_path: Path):
+    tc = load_yaml_scenario(SAMPLE_SDP_BODY_YAML)
+    compiled = compile_sipp_scenarios(tc, tmp_path)
+    assert "CLIENT_A" in compiled
+    client_a_xml = compiled["CLIENT_A"].read_text()
+    assert "Content-Type: application/sdp" in client_a_xml
+    assert "Content-Length: [len]" in client_a_xml
+    assert "m=audio [media_port] RTP/AVP 0" in client_a_xml
+
+
+def test_generate_sipp_csv(tmp_path: Path):
+    csv_file = tmp_path / "subscribers.csv"
+    data = [
+        ["alice", "127.0.0.1", "5060"],
+        ["bob", "127.0.0.1", "5070"],
+    ]
+    res = generate_sipp_csv(data, csv_file, sequential=True)
+    assert res.is_file()
+    content = res.read_text()
+    assert content == "SEQUENTIAL;\nalice;127.0.0.1;5060;\nbob;127.0.0.1;5070;"
