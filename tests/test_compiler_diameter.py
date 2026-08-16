@@ -289,3 +289,49 @@ def test_compile_seagull_scenario(tmp_path: Path):
     # Validate XML syntax is valid
     root = ET.fromstring(content)
     assert root.tag == "scenario"
+
+
+@pytest.mark.asyncio
+async def test_diameter_server_fragmented_stream_handling():
+    tc = load_yaml_scenario(SAMPLE_DIAMETER_YAML)
+    server = AsyncDiameterServer("127.0.0.1", 13873, tc)
+    await server.start()
+
+    # 1. Test fragmented delivery across TCP stream
+    reader, writer = await asyncio.open_connection("127.0.0.1", 13873)
+    udr = DiameterMessage(version=1, flags=0x80, cmd_code=306, app_id=16777217, hbh=55, ete=66)
+    udr.add_avp("Session-Id", "session-fragmented-123")
+    udr.add_avp("Data-Reference", 0)
+    raw_udr = udr.serialize()
+
+    # Send in tiny 4-byte chunks with brief delays to simulate TCP fragmentation
+    chunk_size = 4
+    for i in range(0, len(raw_udr), chunk_size):
+        writer.write(raw_udr[i:i + chunk_size])
+        await writer.drain()
+        await asyncio.sleep(0.005)
+
+    raw_uda = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+    uda = DiameterMessage.parse(raw_uda)
+    assert uda.is_request is False
+    assert uda.cmd_code == 306
+    assert uda.get_avp_value("Session-Id") == "session-fragmented-123"
+    assert uda.get_avp_value("Result-Code") == 2001
+
+    writer.close()
+    await writer.wait_closed()
+
+    # 2. Test incomplete read / abrupt disconnect handling
+    reader2, writer2 = await asyncio.open_connection("127.0.0.1", 13873)
+    # Send partial header (10 bytes < 20 bytes) and close connection abruptly
+    writer2.write(raw_udr[:10])
+    await writer2.drain()
+    writer2.close()
+    await writer2.wait_closed()
+    await asyncio.sleep(0.05)
+
+    # Server should still be healthy and running
+    assert server.is_running
+
+    await server.stop()
+

@@ -335,9 +335,7 @@ class AsyncDiameterServer:
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         while self.is_running:
             try:
-                header = await reader.read(20)
-                if not header or len(header) < 20:
-                    break
+                header = await reader.readexactly(20)
 
                 version = header[0]
                 length = int.from_bytes(header[1:4], "big")
@@ -350,7 +348,7 @@ class AsyncDiameterServer:
                 body_len = max(0, length - 20)
                 body = b""
                 if body_len > 0:
-                    body = await reader.read(body_len)
+                    body = await reader.readexactly(body_len)
 
                 req_msg = DiameterMessage.parse(header + body)
                 self.received_messages.append(req_msg)
