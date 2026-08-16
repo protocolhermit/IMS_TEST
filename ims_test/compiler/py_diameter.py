@@ -1,0 +1,473 @@
+"""Pure-Python Async Diameter Server for Cx, Sh, Rx, Ro testing (RFC 6733 & 3GPP)."""
+import asyncio
+import logging
+import struct
+from typing import Any, Dict, List, Optional, Tuple, Union
+from ims_test.dsl.models import ActionType, AVPAssignment, ProtocolType, ScenarioStep, TestCase
+
+logger = logging.getLogger(__name__)
+
+# Standard & 3GPP Command Codes
+COMMAND_CODES = {
+    # RFC 6733 Base
+    "CER": 257, "CEA": 257,
+    "DWR": 280, "DWA": 280,
+    "DPR": 282, "DPA": 282,
+    # 3GPP Cx/Dx (TS 29.228 / TS 29.229)
+    "UAR": 300, "UAA": 300,
+    "SAR": 301, "SAA": 301,
+    "LIR": 302, "LIA": 302,
+    "MAR": 303, "MAA": 303,
+    "RTR": 304, "RTA": 304,
+    "PPR": 305, "PPA": 305,
+    # 3GPP Sh (TS 29.328 / TS 29.329)
+    "UDR": 306, "UDA": 306,
+    "PUR": 307, "PUA": 307,
+    "SNR": 308, "SNA": 308,
+    "PNR": 309, "PNA": 309,
+    # 3GPP Rx (TS 29.214)
+    "AAR": 265, "AAA": 265,
+    "STR": 275, "STA": 275,
+    "ASR": 274, "ASA": 274,
+    "RAR": 258, "RAA": 258,
+    # 3GPP Ro / RFC 4006 Credit Control
+    "CCR": 272, "CCA": 272,
+    "ACR": 271, "ACA": 271,
+}
+
+COMMAND_CODE_NAMES = {
+    257: ("CER", "CEA"),
+    280: ("DWR", "DWA"),
+    282: ("DPR", "DPA"),
+    300: ("UAR", "UAA"),
+    301: ("SAR", "SAA"),
+    302: ("LIR", "LIA"),
+    303: ("MAR", "MAA"),
+    304: ("RTR", "RTA"),
+    305: ("PPR", "PPA"),
+    306: ("UDR", "UDA"),
+    307: ("PUR", "PUA"),
+    308: ("SNR", "SNA"),
+    309: ("PNR", "PNA"),
+    265: ("AAR", "AAA"),
+    275: ("STR", "STA"),
+    274: ("ASR", "ASA"),
+    258: ("RAR", "RAA"),
+    272: ("CCR", "CCA"),
+    271: ("ACR", "ACA"),
+}
+
+# Standard Application IDs
+APPLICATION_IDS = {
+    "BASE": 0,
+    "RO": 4,
+    "RF": 3,
+    "CX": 16777216,
+    "SH": 16777217,
+    "RX": 16777236,
+}
+
+# Well-known AVPs: code -> (name, type, vendor_id, flags)
+AVP_DEFINITIONS = {
+    "User-Name": {"code": 1, "type": "UTF8String", "vendor": 0, "flags": 0x40},
+    "Result-Code": {"code": 268, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "Session-Id": {"code": 263, "type": "UTF8String", "vendor": 0, "flags": 0x40},
+    "Origin-Host": {"code": 264, "type": "DiameterIdentity", "vendor": 0, "flags": 0x40},
+    "Origin-Realm": {"code": 296, "type": "DiameterIdentity", "vendor": 0, "flags": 0x40},
+    "Destination-Host": {"code": 293, "type": "DiameterIdentity", "vendor": 0, "flags": 0x40},
+    "Destination-Realm": {"code": 283, "type": "DiameterIdentity", "vendor": 0, "flags": 0x40},
+    "Auth-Session-State": {"code": 277, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "Vendor-Id": {"code": 266, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "Supported-Vendor-Id": {"code": 265, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "Auth-Application-Id": {"code": 258, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "Acct-Application-Id": {"code": 259, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "CC-Request-Type": {"code": 416, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "CC-Request-Number": {"code": 415, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "User-Data": {"code": 702, "type": "OctetString", "vendor": 10415, "flags": 0xC0},
+    "Data-Reference": {"code": 703, "type": "Unsigned32", "vendor": 10415, "flags": 0xC0},
+    "Server-Assignment-Type": {"code": 614, "type": "Unsigned32", "vendor": 10415, "flags": 0xC0},
+    "Public-Identity": {"code": 601, "type": "UTF8String", "vendor": 10415, "flags": 0xC0},
+    "Experimental-Result-Code": {"code": 298, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+}
+
+# Reverse lookup for AVP Code -> Name
+AVP_CODE_TO_NAME: Dict[Tuple[int, int], str] = {
+    (v["code"], v.get("vendor", 0)): k for k, v in AVP_DEFINITIONS.items()
+}
+
+
+class DiameterAVP:
+    """Represents a Diameter Attribute-Value Pair (AVP)."""
+
+    def __init__(
+        self,
+        code: int,
+        data: bytes,
+        flags: int = 0x40,  # Mandatory by default
+        vendor_id: Optional[int] = None,
+        name: Optional[str] = None,
+    ):
+        self.code = code
+        self.data = data
+        self.flags = flags
+        self.vendor_id = vendor_id
+        if vendor_id and vendor_id > 0:
+            self.flags |= 0x80  # Set Vendor bit
+        self.name = name or AVP_CODE_TO_NAME.get((code, vendor_id or 0), f"AVP_{code}")
+
+    @classmethod
+    def create(cls, name_or_code: Union[str, int], value: Any, vendor_id: Optional[int] = None) -> "DiameterAVP":
+        """Factory method to create a Diameter AVP with type conversion."""
+        code: int
+        flags: int = 0x40
+        vid: Optional[int] = vendor_id
+        avp_name: Optional[str] = None
+
+        if isinstance(name_or_code, str):
+            avp_name = name_or_code
+            if name_or_code in AVP_DEFINITIONS:
+                defn = AVP_DEFINITIONS[name_or_code]
+                code = defn["code"]
+                flags = defn["flags"]
+                vid = defn.get("vendor") or vendor_id
+            else:
+                code = int(name_or_code) if name_or_code.isdigit() else 999
+        else:
+            code = name_or_code
+
+        # Encode value to bytes
+        raw_data: bytes
+        if isinstance(value, bytes):
+            raw_data = value
+        elif isinstance(value, int):
+            raw_data = struct.pack("!I", value)
+        elif isinstance(value, str):
+            raw_data = value.encode("utf-8")
+        else:
+            raw_data = str(value).encode("utf-8")
+
+        return cls(code=code, data=raw_data, flags=flags, vendor_id=vid, name=avp_name)
+
+    def get_value(self) -> Union[int, str, bytes]:
+        """Convert raw bytes to int, string, or keep as bytes."""
+        if len(self.data) == 4:
+            try:
+                return struct.unpack("!I", self.data)[0]
+            except Exception:
+                pass
+        try:
+            return self.data.decode("utf-8")
+        except UnicodeDecodeError:
+            return self.data
+
+    def serialize(self) -> bytes:
+        """Serializes AVP according to RFC 6733 section 4.1 with 4-byte padding."""
+        has_vendor = bool(self.flags & 0x80) and (self.vendor_id is not None and self.vendor_id > 0)
+        hdr_len = 12 if has_vendor else 8
+        total_len = hdr_len + len(self.data)
+
+        buf = bytearray()
+        buf.extend(struct.pack("!I", self.code))
+        length_bytes = total_len.to_bytes(3, "big")
+        buf.append(self.flags)
+        buf.extend(length_bytes)
+
+        if has_vendor:
+            buf.extend(struct.pack("!I", self.vendor_id or 0))
+
+        buf.extend(self.data)
+
+        # Pad to 4-byte boundary (padding not counted in AVP Length)
+        pad_len = (4 - (len(self.data) % 4)) % 4
+        if pad_len > 0:
+            buf.extend(b"\x00" * pad_len)
+
+        return bytes(buf)
+
+    @classmethod
+    def parse_multiple(cls, data: bytes) -> List["DiameterAVP"]:
+        """Parse raw bytes containing sequential AVPs."""
+        avps: List["DiameterAVP"] = []
+        offset = 0
+        while offset + 8 <= len(data):
+            code = struct.unpack("!I", data[offset:offset + 4])[0]
+            flags = data[offset + 4]
+            avp_len = int.from_bytes(data[offset + 5:offset + 8], "big")
+            if avp_len < 8 or offset + avp_len > len(data):
+                break
+
+            has_vendor = bool(flags & 0x80)
+            hdr_len = 12 if has_vendor else 8
+            if avp_len < hdr_len:
+                break
+            vendor_id = struct.unpack("!I", data[offset + 8:offset + 12])[0] if has_vendor else None
+
+            data_start = offset + hdr_len
+            data_end = offset + avp_len
+            avp_payload = data[data_start:data_end]
+
+            avps.append(cls(code=code, data=avp_payload, flags=flags, vendor_id=vendor_id))
+
+            # Move past AVP data plus padding
+            pad_len = (4 - (len(avp_payload) % 4)) % 4
+            offset = data_end + pad_len
+
+        return avps
+
+
+class DiameterMessage:
+    """Represents a Diameter Header and AVP payload (RFC 6733)."""
+
+    def __init__(
+        self,
+        version: int = 1,
+        flags: int = 0,
+        cmd_code: int = 306,
+        app_id: int = 16777217,
+        hbh: int = 1,
+        ete: int = 1,
+        avps: Optional[List[DiameterAVP]] = None,
+    ):
+        self.version = version
+        self.flags = flags
+        self.cmd_code = cmd_code
+        self.app_id = app_id
+        self.hbh = hbh
+        self.ete = ete
+        self.avps: List[DiameterAVP] = avps or []
+
+    @property
+    def is_request(self) -> bool:
+        return bool(self.flags & 0x80)
+
+    @property
+    def command_name(self) -> str:
+        names = COMMAND_CODE_NAMES.get(self.cmd_code)
+        if names:
+            return names[0] if self.is_request else names[1]
+        return f"CMD_{self.cmd_code}"
+
+    def add_avp(self, name_or_code: Union[str, int], value: Any, vendor_id: Optional[int] = None) -> "DiameterMessage":
+        avp = DiameterAVP.create(name_or_code, value, vendor_id=vendor_id)
+        self.avps.append(avp)
+        return self
+
+    def get_avp(self, name_or_code: Union[str, int]) -> Optional[DiameterAVP]:
+        for avp in self.avps:
+            if isinstance(name_or_code, str):
+                if avp.name and avp.name.lower() == name_or_code.lower():
+                    return avp
+                if name_or_code in AVP_DEFINITIONS and avp.code == AVP_DEFINITIONS[name_or_code]["code"]:
+                    return avp
+            elif avp.code == name_or_code:
+                return avp
+        return None
+
+    def get_avp_value(self, name_or_code: Union[str, int]) -> Optional[Any]:
+        avp = self.get_avp(name_or_code)
+        return avp.get_value() if avp else None
+
+    def serialize(self, avp_payload: bytes = b"") -> bytes:
+        """Serializes Diameter Header + AVPs."""
+        if not avp_payload and self.avps:
+            avp_payload = b"".join(avp.serialize() for avp in self.avps)
+
+        length = 20 + len(avp_payload)
+        hdr = bytearray()
+        hdr.append(self.version)
+        hdr.extend(length.to_bytes(3, "big"))
+        hdr.append(self.flags)
+        hdr.extend(self.cmd_code.to_bytes(3, "big"))
+        hdr.extend(self.app_id.to_bytes(4, "big"))
+        hdr.extend(self.hbh.to_bytes(4, "big"))
+        hdr.extend(self.ete.to_bytes(4, "big"))
+        return bytes(hdr) + avp_payload
+
+    @classmethod
+    def parse(cls, raw: bytes) -> "DiameterMessage":
+        """Parses a raw Diameter message."""
+        if len(raw) < 20:
+            raise ValueError(f"Diameter message too short: {len(raw)} bytes")
+
+        version = raw[0]
+        length = int.from_bytes(raw[1:4], "big")
+        flags = raw[4]
+        cmd_code = int.from_bytes(raw[5:8], "big")
+        app_id = int.from_bytes(raw[8:12], "big")
+        hbh = int.from_bytes(raw[12:16], "big")
+        ete = int.from_bytes(raw[16:20], "big")
+
+        avp_bytes = raw[20:length]
+        avps = DiameterAVP.parse_multiple(avp_bytes) if avp_bytes else []
+
+        return cls(
+            version=version,
+            flags=flags,
+            cmd_code=cmd_code,
+            app_id=app_id,
+            hbh=hbh,
+            ete=ete,
+            avps=avps,
+        )
+
+
+class AsyncDiameterServer:
+    """Pure-Python Async Diameter Server for Cx, Sh, Rx, Ro testing."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        test_case: Optional[TestCase] = None,
+        origin_host: str = "stub.ims.example.com",
+        origin_realm: str = "ims.example.com",
+    ):
+        self.host = host
+        self.port = port
+        self.test_case = test_case
+        self.origin_host = origin_host
+        self.origin_realm = origin_realm
+        self.server: Optional[asyncio.Server] = None
+        self.is_running = False
+        self.received_messages: List[DiameterMessage] = []
+        self.assertion_errors: List[str] = []
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        while self.is_running:
+            try:
+                header = await reader.read(20)
+                if not header or len(header) < 20:
+                    break
+
+                version = header[0]
+                length = int.from_bytes(header[1:4], "big")
+                flags = header[4]
+                cmd_code = int.from_bytes(header[5:8], "big")
+                app_id = int.from_bytes(header[8:12], "big")
+                hbh = int.from_bytes(header[12:16], "big")
+                ete = int.from_bytes(header[16:20], "big")
+
+                body_len = max(0, length - 20)
+                body = b""
+                if body_len > 0:
+                    body = await reader.read(body_len)
+
+                req_msg = DiameterMessage.parse(header + body)
+                self.received_messages.append(req_msg)
+
+                # Process message and determine response
+                resp = self._create_response(req_msg)
+                writer.write(resp.serialize())
+                await writer.drain()
+
+            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+                break
+            except Exception as e:
+                logger.debug("Error in Diameter handler: %s", e)
+                break
+
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+    def _create_response(self, req: DiameterMessage) -> DiameterMessage:
+        """Generates response based on test_case scenario or RFC defaults."""
+        resp = DiameterMessage(
+            version=req.version,
+            flags=req.flags & ~0x80,  # Clear Request bit (Answer)
+            cmd_code=req.cmd_code,
+            app_id=req.app_id,
+            hbh=req.hbh,
+            ete=req.ete,
+        )
+
+        # Base Handshake CER -> CEA
+        if req.cmd_code == 257:  # Capabilities-Exchange
+            resp.add_avp("Result-Code", 2001)  # DIAMETER_SUCCESS
+            resp.add_avp("Origin-Host", self.origin_host)
+            resp.add_avp("Origin-Realm", self.origin_realm)
+            resp.add_avp("Auth-Application-Id", req.app_id)
+            return resp
+
+        # Base Watchdog DWR -> DWA
+        if req.cmd_code == 280:  # Device-Watchdog
+            resp.add_avp("Result-Code", 2001)
+            resp.add_avp("Origin-Host", self.origin_host)
+            resp.add_avp("Origin-Realm", self.origin_realm)
+            return resp
+
+        # Preserve Session-Id if present
+        session_id = req.get_avp_value("Session-Id")
+        if session_id:
+            resp.add_avp("Session-Id", session_id)
+
+        # If test case scenario is provided, match scenario steps
+        matched_avps = self._match_scenario_response(req)
+        if matched_avps:
+            for k, v in matched_avps.items():
+                if k == "Session-Id" and resp.get_avp("Session-Id"):
+                    continue
+                resp.add_avp(k, v)
+        else:
+            # Default response Result-Code 2001
+            resp.add_avp("Result-Code", 2001)
+
+        return resp
+
+    def _match_scenario_response(self, req: DiameterMessage) -> Optional[Dict[str, Any]]:
+        """Matches incoming message against test case scenario steps and assertions."""
+        if not self.test_case or not self.test_case.scenario:
+            return None
+
+        scenario = self.test_case.scenario
+        req_cmd_name = req.command_name.upper()
+
+        for idx, step in enumerate(scenario):
+            if step.protocol != ProtocolType.DIAMETER:
+                continue
+
+            # Look for matching receive request step
+            if step.action == ActionType.RECEIVE_REQUEST:
+                step_type = step.type.upper()
+                if step_type == req_cmd_name or (step_type in COMMAND_CODES and COMMAND_CODES[step_type] == req.cmd_code):
+                    # Check assertions if specified
+                    if step.assertions:
+                        for assertion in step.assertions:
+                            if isinstance(assertion, AVPAssignment):
+                                val = req.get_avp_value(assertion.avp)
+                                if val is not None and assertion.expected is not None:
+                                    if str(val) != str(assertion.expected):
+                                        err = f"AVP {assertion.avp} expected {assertion.expected}, got {val}"
+                                        self.assertion_errors.append(err)
+                                elif val is None and assertion.expected is not None:
+                                    # AVP missing
+                                    err = f"AVP {assertion.avp} missing in request, expected {assertion.expected}"
+                                    self.assertion_errors.append(err)
+
+                    # Look ahead for immediate corresponding send response step
+                    if idx + 1 < len(scenario):
+                        next_step = scenario[idx + 1]
+                        if next_step.protocol == ProtocolType.DIAMETER and next_step.action == ActionType.SEND_RESPONSE:
+                            return next_step.avps or {"Result-Code": 2001}
+
+            elif step.action == ActionType.SEND_RESPONSE:
+                step_type = step.type.upper()
+                if step_type == req_cmd_name.replace("R", "A") or step_type == req_cmd_name:
+                    return step.avps or {"Result-Code": 2001}
+
+        return None
+
+    async def start(self):
+        """Starts the async Diameter TCP server."""
+        self.server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        self.is_running = True
+
+    async def stop(self):
+        """Stops the async Diameter TCP server."""
+        self.is_running = False
+        if self.server:
+            self.server.close()
+            await self.server.wait_closed()
+            self.server = None

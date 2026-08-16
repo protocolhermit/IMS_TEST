@@ -1,0 +1,291 @@
+import pytest
+import asyncio
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from ims_test.dsl.loader import load_yaml_scenario
+from ims_test.compiler.py_diameter import AsyncDiameterServer, DiameterMessage, DiameterAVP, COMMAND_CODES
+from ims_test.compiler.seagull import compile_seagull_scenario
+
+SAMPLE_DIAMETER_YAML = """
+test_case:
+  id: "TC_DIAMETER_001"
+  title: "Diameter Sh Test"
+  scope: "UNIT"
+  sut:
+    type: "SINGLE_COMPONENT"
+    component: "MMTEL"
+    host: "127.0.0.1"
+    sip_port: 5080
+  topology:
+    emulated_nodes:
+      - name: "HSS_STUB"
+        type: "DIAMETER_SERVER"
+        interface: "Sh"
+        ip: "127.0.0.1"
+        port: 13868
+  scenario:
+    - step: 1
+      actor: "HSS_STUB"
+      action: "receive request"
+      protocol: "DIAMETER"
+      type: "UDR"
+      assertions:
+        - avp: "Data-Reference"
+          expected: 0
+    - step: 2
+      actor: "HSS_STUB"
+      action: "send response"
+      protocol: "DIAMETER"
+      type: "UDA"
+      avps:
+        Result-Code: 2001
+        User-Data: "<CFU>sip:charlie@ims.example.com</CFU>"
+"""
+
+SAMPLE_CX_RO_YAML = """
+test_case:
+  id: "TC_DIAMETER_002"
+  title: "Diameter Cx and Ro Multi-Interface"
+  scope: "SUBSYSTEM"
+  sut:
+    type: "SINGLE_COMPONENT"
+    component: "S-CSCF"
+    host: "127.0.0.1"
+    sip_port: 5060
+  topology:
+    emulated_nodes:
+      - name: "HSS_STUB"
+        type: "DIAMETER_SERVER"
+        interface: "Cx"
+        ip: "127.0.0.1"
+        port: 13869
+      - name: "OCS_STUB"
+        type: "DIAMETER_SERVER"
+        interface: "Ro"
+        ip: "127.0.0.1"
+        port: 13870
+  scenario:
+    - step: 1
+      actor: "HSS_STUB"
+      action: "receive request"
+      protocol: "DIAMETER"
+      type: "MAR"
+    - step: 2
+      actor: "HSS_STUB"
+      action: "send response"
+      protocol: "DIAMETER"
+      type: "MAA"
+      avps:
+        Result-Code: 2001
+    - step: 3
+      actor: "OCS_STUB"
+      action: "receive request"
+      protocol: "DIAMETER"
+      type: "CCR"
+    - step: 4
+      actor: "OCS_STUB"
+      action: "send response"
+      protocol: "DIAMETER"
+      type: "CCA"
+      avps:
+        Result-Code: 2001
+        CC-Request-Type: 1
+        CC-Request-Number: 0
+"""
+
+@pytest.mark.asyncio
+async def test_py_diameter_server_startup_and_response():
+    tc = load_yaml_scenario(SAMPLE_DIAMETER_YAML)
+    server = AsyncDiameterServer("127.0.0.1", 13868, tc)
+    await server.start()
+    assert server.is_running
+    
+    # Verify socket is open and accepting TCP connections
+    reader, writer = await asyncio.open_connection("127.0.0.1", 13868)
+    # Send dummy Diameter header (length 20 bytes, version 1, cmd 306 = 0x000132, flags 0x80 Request)
+    dummy_udr = (1).to_bytes(1, 'big') + (20).to_bytes(3, 'big') + b'\x80\x00\x01\x32' + b'\x01\x00\x00\x00' + b'\x00\x00\x00\x01' + b'\x00\x00\x00\x01'
+    writer.write(dummy_udr)
+    await writer.drain()
+    
+    # Read response
+    resp_hdr = await asyncio.wait_for(reader.read(20), timeout=2.0)
+    assert len(resp_hdr) >= 20
+    writer.close()
+    await writer.wait_closed()
+    await server.stop()
+    assert not server.is_running
+
+
+def test_diameter_avp_and_message_serialization():
+    # Test AVP creation and serialization
+    avp_rc = DiameterAVP.create("Result-Code", 2001)
+    serialized_rc = avp_rc.serialize()
+    assert len(serialized_rc) == 12  # 8 bytes header + 4 bytes value
+    assert avp_rc.get_value() == 2001
+
+    # Test String AVP with padding
+    avp_sess = DiameterAVP.create("Session-Id", "sess-12345")
+    serialized_sess = avp_sess.serialize()
+    # "sess-12345" is 10 bytes -> 8 header + 10 data = 18 bytes length. Padding to 4-byte boundary makes it 20 bytes.
+    assert len(serialized_sess) == 20
+
+    # Test Vendor Specific AVP (User-Data has vendor 10415)
+    avp_ud = DiameterAVP.create("User-Data", "<data>test</data>")
+    serialized_ud = avp_ud.serialize()
+    assert bool(avp_ud.flags & 0x80)  # Vendor flag is set
+    assert avp_ud.vendor_id == 10415
+    # 12 bytes header (with vendor) + 17 bytes string = 29 bytes. Padded to 32 bytes.
+    assert len(serialized_ud) == 32
+
+    # Build full Diameter Message
+    msg = DiameterMessage(version=1, flags=0x80, cmd_code=306, app_id=16777217, hbh=42, ete=99)
+    msg.add_avp("Session-Id", "test-session-sh")
+    msg.add_avp("Data-Reference", 0)
+    msg.add_avp("User-Data", "<data>test</data>")
+    raw = msg.serialize()
+
+    # Parse back
+    parsed = DiameterMessage.parse(raw)
+    assert parsed.version == 1
+    assert parsed.flags == 0x80
+    assert parsed.cmd_code == 306
+    assert parsed.app_id == 16777217
+    assert parsed.hbh == 42
+    assert parsed.ete == 99
+    assert parsed.is_request is True
+    assert parsed.command_name == "UDR"
+    assert parsed.get_avp_value("Session-Id") == "test-session-sh"
+    assert parsed.get_avp_value("Data-Reference") == 0
+    assert parsed.get_avp_value("User-Data") == "<data>test</data>"
+
+
+def test_diameter_message_parse_validation():
+    # Test invalid short message
+    with pytest.raises(ValueError, match="too short"):
+        DiameterMessage.parse(b"\x01\x00\x00\x10")
+
+
+@pytest.mark.asyncio
+async def test_diameter_server_capabilities_exchange_and_udr():
+    tc = load_yaml_scenario(SAMPLE_DIAMETER_YAML)
+    server = AsyncDiameterServer("127.0.0.1", 13871, tc)
+    await server.start()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", 13871)
+
+    # 1. Send CER (cmd_code 257)
+    cer = DiameterMessage(version=1, flags=0x80, cmd_code=257, app_id=0, hbh=10, ete=20)
+    cer.add_avp("Origin-Host", "client.ims.example.com")
+    cer.add_avp("Origin-Realm", "ims.example.com")
+    writer.write(cer.serialize())
+    await writer.drain()
+
+    raw_cea = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+    cea = DiameterMessage.parse(raw_cea)
+    assert cea.is_request is False
+    assert cea.cmd_code == 257
+    assert cea.command_name == "CEA"
+    assert cea.hbh == 10
+    assert cea.ete == 20
+    assert cea.get_avp_value("Result-Code") == 2001
+
+    # 2. Send DWR (Device-Watchdog cmd_code 280)
+    dwr = DiameterMessage(version=1, flags=0x80, cmd_code=280, app_id=0, hbh=15, ete=25)
+    writer.write(dwr.serialize())
+    await writer.drain()
+
+    raw_dwa = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+    dwa = DiameterMessage.parse(raw_dwa)
+    assert dwa.cmd_code == 280
+    assert dwa.command_name == "DWA"
+    assert dwa.get_avp_value("Result-Code") == 2001
+
+    # 3. Send UDR with Session-Id and Data-Reference
+    udr = DiameterMessage(version=1, flags=0x80, cmd_code=306, app_id=16777217, hbh=11, ete=21)
+    udr.add_avp("Session-Id", "session-udr-999")
+    udr.add_avp("Data-Reference", 0)
+    writer.write(udr.serialize())
+    await writer.drain()
+
+    raw_uda = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+    uda = DiameterMessage.parse(raw_uda)
+    assert uda.is_request is False
+    assert uda.cmd_code == 306
+    assert uda.command_name == "UDA"
+    assert uda.hbh == 11
+    assert uda.ete == 21
+    assert uda.get_avp_value("Session-Id") == "session-udr-999"
+    assert uda.get_avp_value("Result-Code") == 2001
+    assert uda.get_avp_value("User-Data") == "<CFU>sip:charlie@ims.example.com</CFU>"
+
+    assert len(server.assertion_errors) == 0
+    assert len(server.received_messages) == 3
+
+    writer.close()
+    await writer.wait_closed()
+    await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_diameter_server_ro_credit_control():
+    tc = load_yaml_scenario(SAMPLE_CX_RO_YAML)
+    server = AsyncDiameterServer("127.0.0.1", 13872, tc)
+    await server.start()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", 13872)
+
+    # Send CCR (Credit-Control-Request 272)
+    ccr = DiameterMessage(version=1, flags=0x80, cmd_code=272, app_id=4, hbh=101, ete=202)
+    ccr.add_avp("Session-Id", "ro-session-777")
+    ccr.add_avp("CC-Request-Type", 1)
+    ccr.add_avp("CC-Request-Number", 0)
+    writer.write(ccr.serialize())
+    await writer.drain()
+
+    raw_cca = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+    cca = DiameterMessage.parse(raw_cca)
+    assert cca.cmd_code == 272
+    assert cca.command_name == "CCA"
+    assert cca.hbh == 101
+    assert cca.ete == 202
+    assert cca.get_avp_value("Session-Id") == "ro-session-777"
+    assert cca.get_avp_value("Result-Code") == 2001
+    assert cca.get_avp_value("CC-Request-Type") == 1
+    assert cca.get_avp_value("CC-Request-Number") == 0
+
+    writer.close()
+    await writer.wait_closed()
+    await server.stop()
+
+
+def test_compile_seagull_scenario(tmp_path: Path):
+    tc = load_yaml_scenario(SAMPLE_CX_RO_YAML)
+    out_dir = tmp_path / "seagull_out"
+    files = compile_seagull_scenario(tc, out_dir)
+
+    assert "scenario" in files
+    scenario_path = files["scenario"]
+    assert scenario_path.exists()
+
+    content = scenario_path.read_text(encoding="utf-8")
+    assert "<scenario>" in content
+    assert '<command name="MAR">' in content
+    assert '<command name="MAA">' in content
+    assert '<command name="CCR">' in content
+    assert '<command name="CCA">' in content
+    assert '<avp name="Result-Code" value="2001">' in content
+
+    # Verify per-actor scenarios generated
+    assert "HSS_STUB" in files
+    assert "OCS_STUB" in files
+    hss_content = files["HSS_STUB"].read_text(encoding="utf-8")
+    assert '<command name="MAR">' in hss_content
+    assert '<command name="MAA">' in hss_content
+
+    ocs_content = files["OCS_STUB"].read_text(encoding="utf-8")
+    assert '<command name="CCR">' in ocs_content
+    assert '<command name="CCA">' in ocs_content
+
+    # Validate XML syntax is valid
+    root = ET.fromstring(content)
+    assert root.tag == "scenario"
