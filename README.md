@@ -2,7 +2,7 @@
 
 `IMS_TEST` is a standalone, AI-native test automation framework for validating telecom IMS entities (`mod_mmtel`, `mod_atcf`, `mod_diameter`, Kamailio CSCFs, and composite core topologies).
 
----
+> 📖 **Full Documentation:** See the [Comprehensive User & Configuration Guide](docs/USER_AND_CONFIGURATION_GUIDE.md) for detailed parameter dictionaries, flow diagrams, AI prompt engineering guides, and pre-built 3GPP skill templates.
 
 ## Overview
 
