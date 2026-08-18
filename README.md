@@ -4,6 +4,7 @@
 
 > 📖 **Documentation:**
 > - [**Comprehensive User & Configuration Guide**](docs/USER_AND_CONFIGURATION_GUIDE.md): Parameter dictionaries, flow diagrams, AI prompt engineering guides, and pre-built 3GPP skill templates.
+> - [**Server Installation & Multi-SUT Cookbook**](docs/SERVER_INSTALLATION_AND_SUT_COOKBOOK.md): Server deployment, non-root capabilities, network isolation modes, and practical test recipes for FreeSWITCH `mod_mmtel`, `mod_atcf`, Kamailio CSCFs, and external cores.
 > - [**System Architecture & Interconnections**](docs/ARCHITECTURE_AND_INTERCONNECTIONS.md): Subsystems, network boundary isolation, concurrency synchronization barrier, telemetry capture, and ITU-T G.107 E-model audio QoS pipeline.
 > - [**AI Prompt Library**](prompts/PROMPT_LIBRARY.md): Ready-to-use natural language prompts (Skills 1 to 7) for `ims-test generate`.
 
