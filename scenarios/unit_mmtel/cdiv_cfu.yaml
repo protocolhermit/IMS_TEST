@@ -8,20 +8,24 @@ test_case:
 sut:
   type: "SINGLE_COMPONENT"
   component: "MMTEL_AS"
-  host: "10.200.1.100"
+  host: "127.0.0.1"
   sip_port: 5080
 
 topology:
   emulated_nodes:
     - name: "S_CSCF_STUB"
       type: "SIP_PROXY"
-      ip: "10.200.1.10"
+      ip: "127.0.0.1"
       port: 5060
 
     - name: "HSS_SH_STUB"
       type: "DIAMETER_SERVER"
       interface: "Sh"
-      ip: "10.200.1.50"
+      # Must match the sandbox's ConnectPeer name (fs_sandbox/freeDiameter.conf)
+      # or freeDiameter accepts the base CER/CEA handshake but never routes
+      # application traffic to this peer (silent local 3002 on every request).
+      identity: "hss.mmtel.test"
+      ip: "127.0.0.1"
       port: 3868
 
 scenario:
@@ -31,14 +35,43 @@ scenario:
     protocol: "SIP"
     type: "INVITE"
     destination: "sut"
+    # The sandbox's "term" dialplan extension (fs_sandbox/conf/
+    # freeswitch.xml) matches on a plain numeric destination_number
+    # (`^\+?\d+$`) and unconditionally invokes mmtel_inbound direction=term
+    # -- there's no Route/X-MMTel-Dir header involved for a terminating call,
+    # unlike the "orig" extension. The forward target ("charlie") comes
+    # entirely from this test's own HSS_SH_STUB UDA response below, not from
+    # the sandbox's seeded subscriber DB, so any unused numbers are fine.
     headers:
-      Route: "<sip:mmtel@10.200.1.100:5080;lr;mode=orig>"
-      From: "<sip:alice@ims.example.com>;tag=1111"
-      To: "<sip:bob@ims.example.com>"
-      P-Asserted-Identity: "<sip:alice@ims.example.com>"
-      P-Served-User: "<sip:bob@ims.example.com>;sescase=term;regstate=reg"
+      From: "<sip:15559999@ims.example.com>;tag=1111"
+      To: "<sip:15550001@ims.example.com>"
+      P-Asserted-Identity: "<sip:15559999@ims.example.com>"
+    # mmtel_inbound rejects a media-less INVITE outright (488/Q.850 cause 96
+    # MANDATORY_IE_MISSING) before it ever gets to the diversion logic --
+    # every real SIPp fixture under mod_mmtel/tests/sipp includes this same
+    # minimal audio offer for exactly that reason.
+    body:
+      sdp: |
+        v=0
+        o=user1 53655765 2353687637 IN IP4 [local_ip]
+        s=-
+        c=IN IP4 [local_ip]
+        t=0 0
+        m=audio 6000 RTP/AVP 0
+        a=rtpmap:0 PCMU/8000
 
+  # mod_sofia answers every well-formed INVITE with a provisional 100
+  # Trying immediately, before mmtel_inbound's own dialplan logic (the Sh
+  # dip, the diversion decision) even runs. The compiler has no "optional"
+  # response concept, but FreeSWITCH sends this deterministically, so it's
+  # modeled as a plain required step rather than an optional one.
   - step: 2
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "100"
+
+  - step: 3
     actor: "HSS_SH_STUB"
     action: "receive request"
     protocol: "DIAMETER"
@@ -47,23 +80,45 @@ scenario:
       - avp: "Data-Reference"
         expected: 0
 
-  - step: 3
+  # mm_profile.c parses <simservs> (3GPP TS 24.604's own XCAP simservs
+  # document schema), not an invented tag -- this is the exact shape
+  # mod_mmtel's own test peer (tests/peer/mmtel_peer.py) uses for its
+  # working CFU fixture.
+  - step: 4
     actor: "HSS_SH_STUB"
     action: "send response"
     protocol: "DIAMETER"
     type: "UDA"
     avps:
       Result-Code: 2001
-      User-Data: "<CommunicationDiversion><ForwardTo>sip:charlie@ims.example.com</ForwardTo></CommunicationDiversion>"
+      User-Data: "<simservs><call-source>csTest</call-source><communication-diversion active=\"true\"><rule id=\"cfu\"><conditions/><target>sip:15550002@ims.example.com</target></rule></communication-diversion></simservs>"
 
-  - step: 4
+  # mmtel_inbound charges the call over Ro before dispatching the diverted
+  # leg (on-ocs-failure=terminate is the sandbox default -- an unanswered or
+  # invalid CCR-Initial gets the whole call rejected, not just skipped).
+  - step: 5
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "CCR"
+
+  - step: 6
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "CCA"
+    avps:
+      Result-Code: 2001
+      CC-Time: 60
+
+  - step: 7
     actor: "S_CSCF_STUB"
     action: "receive request"
     protocol: "SIP"
     type: "INVITE"
     assertions:
       - header: "Request-Line"
-        matches: ".*sip:charlie@ims.example.com.*"
+        matches: ".*15550002.*"
 
 verifications:
   - check: "sip_flow_complete"

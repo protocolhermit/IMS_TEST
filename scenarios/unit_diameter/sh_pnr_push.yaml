@@ -1,0 +1,64 @@
+test_case:
+  id: "TC_UNIT_DIAMETER_PNR_001"
+  title: "mod_diameter Unit Test - Inbound Sh Push-Notification-Request"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 29.328 / RFC 6733"
+  timeout_seconds: 15
+
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "DIAMETER_AS"
+  host: "127.0.0.1"
+  diameter_port: 3869
+
+topology:
+  emulated_nodes:
+    - name: "HSS_SH_STUB"
+      type: "DIAMETER_SERVER"
+      interface: "Sh"
+      identity: "hss.mmtel.test"
+      ip: "127.0.0.1"
+      port: 3868
+
+scenario:
+  - step: 1
+    actor: "HSS_SH_STUB"
+    action: "send request"
+    protocol: "DIAMETER"
+    type: "PNR"
+    destination: "sut"
+    avps:
+      Destination-Realm: "mmtel.test"
+      Public-Identity: "sip:alice@ims.test"
+      User-Data: "<Sh-Data><RepositoryData><ServiceIndication>mmtel</ServiceIndication></RepositoryData></Sh-Data>"
+
+  - step: 2
+    actor: "sut"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "PNR"
+    assertions:
+      - avp: "Public-Identity"
+        expected: "sip:alice@ims.test"
+
+  - step: 3
+    actor: "sut"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "PNA"
+    destination: "HSS_SH_STUB"
+    avps:
+      Result-Code: 2001
+
+  - step: 4
+    actor: "HSS_SH_STUB"
+    action: "receive response"
+    protocol: "DIAMETER"
+    type: "PNA"
+    assertions:
+      - avp: "Result-Code"
+        expected: 2001
+
+verifications:
+  - check: "diameter_flow_complete"
+    expected_status: "SUCCESS"

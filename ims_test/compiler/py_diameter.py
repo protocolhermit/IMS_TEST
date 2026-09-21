@@ -91,6 +91,12 @@ AVP_DEFINITIONS = {
     "Server-Assignment-Type": {"code": 614, "type": "Unsigned32", "vendor": 10415, "flags": 0xC0},
     "Public-Identity": {"code": 601, "type": "UTF8String", "vendor": 10415, "flags": 0xC0},
     "Experimental-Result-Code": {"code": 298, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "Vendor-Specific-Application-Id": {"code": 260, "type": "Grouped", "vendor": 0, "flags": 0x40},
+    "Host-IP-Address": {"code": 257, "type": "Address", "vendor": 0, "flags": 0x40},
+    "Product-Name": {"code": 269, "type": "UTF8String", "vendor": 0, "flags": 0x40},
+    "CC-Time": {"code": 420, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
+    "Granted-Service-Unit": {"code": 431, "type": "Grouped", "vendor": 0, "flags": 0x40},
+    "Multiple-Services-Credit-Control": {"code": 456, "type": "Grouped", "vendor": 0, "flags": 0x40},
 }
 
 # Reverse lookup for AVP Code -> Name
@@ -336,8 +342,17 @@ class AsyncDiameterServer:
         self.is_running = False
         self.received_messages: List[DiameterMessage] = []
         self.assertion_errors: List[str] = []
+        # Tracks the current peer connection so send_request() can push an
+        # unsolicited message (e.g. an Sh PNR) the way a real HSS would --
+        # this server otherwise only ever responds to what it's sent. Only
+        # the most recent connection is kept: every mod_IMS sandbox this
+        # adapter talks to has exactly one ConnectPeer, so there's only ever
+        # one real peer to track.
+        self._writer: Optional[asyncio.StreamWriter] = None
+        self._next_hbh = 1
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self._writer = writer
         while self.is_running:
             try:
                 header = await reader.readexactly(20)
@@ -366,10 +381,14 @@ class AsyncDiameterServer:
                 req_msg = DiameterMessage.parse(header + body)
                 self.received_messages.append(req_msg)
 
-                # Process message and determine response
-                resp = self._create_response(req_msg)
-                writer.write(resp.serialize())
-                await writer.drain()
+                # Only requests get an auto-generated reply. An answer (e.g.
+                # the PNA that comes back after send_request() pushes a PNR)
+                # is a reply to something *we* sent -- responding to it too
+                # would send the peer a bogus, unsolicited extra message.
+                if req_msg.is_request:
+                    resp = self._create_response(req_msg)
+                    writer.write(resp.serialize())
+                    await writer.drain()
 
             except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
                 break
@@ -393,20 +412,51 @@ class AsyncDiameterServer:
             hbh=req.hbh,
             ete=req.ete,
         )
+        # RFC 6733 5.3 makes Origin-Host/Origin-Realm mandatory on *every*
+        # Diameter message, not just CER/CEA -- a strict charging client
+        # (mod_mmtel's mm_charging.c validating a Ro CCA in particular) can
+        # treat an answer missing them as unusable and report its own
+        # request as TIMED OUT even though a reply genuinely arrived.
+        resp.add_avp("Origin-Host", self.origin_host)
+        resp.add_avp("Origin-Realm", self.origin_realm)
 
         # Base Handshake CER -> CEA
         if req.cmd_code == 257:  # Capabilities-Exchange
             resp.add_avp("Result-Code", 2001)  # DIAMETER_SUCCESS
-            resp.add_avp("Origin-Host", self.origin_host)
-            resp.add_avp("Origin-Realm", self.origin_realm)
-            resp.add_avp("Auth-Application-Id", req.app_id)
+            # RFC 6733 section 5.3.2 makes Host-IP-Address, (top-level)
+            # Vendor-Id, and Product-Name mandatory in every CEA. A strict
+            # implementation like freeDiameter parses a CEA missing them,
+            # finds it non-conformant, and silently closes the connection a
+            # moment later -- which looks exactly like a working handshake
+            # followed by inexplicable routing failures (local 3002) on the
+            # next request, because the peer is already gone by then.
+            # Host-IP-Address uses the Diameter "Address" format: a 2-byte
+            # AddressType (1 = IPv4) followed by the raw address octets --
+            # not a plain int/string, so it's built by hand here.
+            addr_family = struct.pack("!H", 1)  # IPv4
+            addr_octets = bytes(int(o) for o in self.host.split(".")) if self.host.count(".") == 3 else b"\x7f\x00\x00\x01"
+            resp.add_avp("Host-IP-Address", addr_family + addr_octets)
+            resp.add_avp("Vendor-Id", 10415)
+            resp.add_avp("Product-Name", "ims_test-diameter-stub")
+            # CER/CEA's own header app_id is always 0 (base protocol); the
+            # applications a peer actually supports are declared via
+            # Auth-Application-Id / Vendor-Specific-Application-Id AVPs.
+            # Without these, freeDiameter completes the base handshake but
+            # then refuses to route any application request to this peer at
+            # all ("no suitable candidate", local Result-Code 3002) --
+            # advertise Ro (4, no vendor) and 3GPP Sh (16777217, vendor
+            # 10415), the two applications every mod_IMS scenario needs.
+            resp.add_avp("Auth-Application-Id", 4)
+            vsai = (
+                DiameterAVP.create("Vendor-Id", 10415).serialize()
+                + DiameterAVP.create("Auth-Application-Id", 16777217).serialize()
+            )
+            resp.add_avp("Vendor-Specific-Application-Id", vsai)
             return resp
 
         # Base Watchdog DWR -> DWA
         if req.cmd_code == 280:  # Device-Watchdog
             resp.add_avp("Result-Code", 2001)
-            resp.add_avp("Origin-Host", self.origin_host)
-            resp.add_avp("Origin-Realm", self.origin_realm)
             return resp
 
         # Preserve Session-Id if present
@@ -414,11 +464,39 @@ class AsyncDiameterServer:
         if session_id:
             resp.add_avp("Session-Id", session_id)
 
+        # RFC 4006's CC-Answer ABNF (section 3.2) marks Auth-Application-Id,
+        # CC-Request-Type, and CC-Request-Number as mandatory ({ }), not
+        # optional. dm_tx_send() (mod_diameter's Ro/Sh client) hands the
+        # request to freeDiameter's own fd_msg_send_timeout(), so answer
+        # validation against the loaded dictionary (dict_dcca.fdx) happens
+        # inside libfdcore itself -- an answer missing a dictionary-mandatory
+        # AVP can be silently discarded there before the app ever sees it,
+        # which looks identical to "no answer arrived" (TIMEOUT) even though
+        # one genuinely reached the TCP socket.
+        if req.cmd_code == 272:  # Credit-Control
+            resp.add_avp("Auth-Application-Id", req.app_id)
+            for name in ("CC-Request-Type", "CC-Request-Number"):
+                val = req.get_avp_value(name)
+                if val is not None:
+                    resp.add_avp(name, val)
+
         # If test case scenario is provided, match scenario steps
         matched_avps = self._match_scenario_response(req)
         if matched_avps:
             for k, v in matched_avps.items():
                 if k == "Session-Id" and resp.get_avp("Session-Id"):
+                    continue
+                if k == "CC-Time":
+                    # The DSL's avps: is a flat Dict[str, Any] -- it can't
+                    # express the nested Multiple-Services-Credit-Control /
+                    # Granted-Service-Unit grouping a real Ro CCA needs for a
+                    # charging client (mod_mmtel's mm_charging.c in
+                    # particular) to recognize a valid grant; a scenario
+                    # author writing a flat "CC-Time: 60" gets the properly
+                    # wrapped grouped AVP instead of a rejected/ignored one.
+                    gsu = DiameterAVP.create("CC-Time", v).serialize()
+                    mscc = DiameterAVP.create("Granted-Service-Unit", gsu).serialize()
+                    resp.add_avp("Multiple-Services-Credit-Control", mscc)
                     continue
                 resp.add_avp(k, v)
         else:
@@ -469,6 +547,28 @@ class AsyncDiameterServer:
                     return step.avps or {"Result-Code": 2001}
 
         return None
+
+    async def send_request(
+        self, command: str, avps: Optional[Dict[str, Any]] = None, app_id: int = 16777217
+    ) -> bool:
+        """Proactively sends a request to the connected peer (e.g. an Sh PNR
+        push) -- the inverse of this server's normal request/response role.
+        Returns False if no peer is connected yet."""
+        if not self._writer:
+            return False
+        code = COMMAND_CODES.get(command.upper())
+        if code is None:
+            raise ValueError(f"unknown Diameter command {command!r}")
+        hbh = self._next_hbh
+        self._next_hbh += 1
+        msg = DiameterMessage(flags=0x80, cmd_code=code, app_id=app_id, hbh=hbh, ete=hbh)
+        msg.add_avp("Origin-Host", self.origin_host)
+        msg.add_avp("Origin-Realm", self.origin_realm)
+        for name, value in (avps or {}).items():
+            msg.add_avp(name, value)
+        self._writer.write(msg.serialize())
+        await self._writer.drain()
+        return True
 
     async def start(self):
         """Starts the async Diameter TCP server."""

@@ -1,0 +1,61 @@
+test_case:
+  id: "TC_UNIT_MGCF_ROUTE_001"
+  title: "MGCF/IMS-MGW Unit Test - PS-to-CS Breakout Routing Decision"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 29.163 (Mj/Mn interworking)"
+  timeout_seconds: 15
+
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "MGCF"
+  host: "127.0.0.1"
+  sip_port: 5080
+
+topology:
+  emulated_nodes:
+    - name: "S_CSCF_STUB"
+      type: "SIP_PROXY"
+      ip: "127.0.0.1"
+      port: 5060
+
+    - name: "CS_GATEWAY_STUB"
+      type: "SIP_PROXY"
+      ip: "127.0.0.1"
+      port: 5090
+
+scenario:
+  - step: 1
+    actor: "S_CSCF_STUB"
+    action: "send request"
+    protocol: "SIP"
+    type: "INVITE"
+    destination: "sut"
+    headers:
+      From: "<sip:alice@ims.example.com>;tag=1010"
+      To: "<sip:+14155550100@mgcf.example.com;user=phone>"
+      P-Asserted-Identity: "<sip:alice@ims.example.com>"
+
+  - step: 2
+    actor: "CS_GATEWAY_STUB"
+    action: "receive request"
+    protocol: "SIP"
+    type: "INVITE"
+    assertions:
+      - header: "Request-Line"
+        matches: ".*\\+14155550100.*"
+
+  - step: 3
+    actor: "CS_GATEWAY_STUB"
+    action: "send response"
+    protocol: "SIP"
+    type: "200"
+
+  - step: 4
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "200"
+
+verifications:
+  - check: "sip_flow_complete"
+    expected_status: "SUCCESS"

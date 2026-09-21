@@ -193,7 +193,9 @@ def test_compile_sipp_uac_xml(tmp_path: Path):
     xml_content = xml_path.read_text()
     assert '<scenario name="CLIENT_A">' in xml_content
     assert "<send>" in xml_content
-    assert "INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0" in xml_content
+    # Request-URI is derived from the To header (matches what a real UA sends),
+    # not the undefined SIPp [service] keyword.
+    assert "INVITE sip:bob@ims.example.com SIP/2.0" in xml_content
     assert "From: <sip:alice@ims.example.com>;tag=1234" in xml_content
     assert '<recv response="200"' in xml_content
 
@@ -208,7 +210,7 @@ def test_compile_sipp_uas_xml(tmp_path: Path):
     xml_content = xml_path.read_text()
     assert '<scenario name="SERVER_B">' in xml_content
     assert '<recv request="INVITE">' in xml_content
-    assert '<ereg regexp=".*alice.*" search_in="hdr" header="From" check_it="true"/>' in xml_content
+    assert '<ereg regexp=".*alice.*" search_in="hdr" header="From" check_it="true" assign_to="ims_test_m0"/>' in xml_content
     assert "SIP/2.0 180 Ringing" in xml_content
     assert "SIP/2.0 200 OK" in xml_content
     assert "Contact: <sip:bob@127.0.0.1:5070>" in xml_content
@@ -226,16 +228,16 @@ def test_compile_sipp_multi_actor_and_assertions(tmp_path: Path):
     scscf_xml = compiled["S_CSCF"].read_text()
     assert '<scenario name="S_CSCF">' in scscf_xml
     assert '<recv request="REGISTER">' in scscf_xml
-    assert '<ereg regexp=".*" search_in="hdr" header="Path" check_it="true"/>' in scscf_xml
-    assert '<ereg regexp="icid-value=.*" search_in="hdr" header="P-Charging-Vector" check_it="true"/>' in scscf_xml
-    assert '<ereg regexp="^<sip:alice@ims\\.example\\.com>$" search_in="hdr" header="To" check_it="true"/>' in scscf_xml
+    assert '<ereg regexp=".*" search_in="hdr" header="Path" check_it="true" assign_to="ims_test_m0"/>' in scscf_xml
+    assert '<ereg regexp="icid-value=.*" search_in="hdr" header="P-Charging-Vector" check_it="true" assign_to="ims_test_m1"/>' in scscf_xml
+    assert '<ereg regexp="^<sip:alice@ims\.example\.com>$" search_in="hdr" header="To" check_it="true" assign_to="ims_test_m2"/>' in scscf_xml
     assert "SIP/2.0 200 OK" in scscf_xml
 
     client_a_xml = compiled["CLIENT_A"].read_text()
     assert '<scenario name="CLIENT_A">' in client_a_xml
-    assert "REGISTER sip:[service]@[remote_ip]:[remote_port] SIP/2.0" in client_a_xml
+    assert "REGISTER sip:alice@ims.example.com SIP/2.0" in client_a_xml
     assert '<recv response="200"' in client_a_xml
-    assert '<ereg regexp="<sip:orig@scscf.ims.example.com:5060;lr>" search_in="hdr" header="Service-Route" check_it="true"/>' in client_a_xml
+    assert '<ereg regexp="<sip:orig@scscf.ims.example.com:5060;lr>" search_in="hdr" header="Service-Route" check_it="true" assign_to="ims_test_m0"/>' in client_a_xml
     assert '<pause milliseconds="1000"/>' in client_a_xml
     assert '<exec play_pcap_audio="g711a.pcap"/>' in client_a_xml
 

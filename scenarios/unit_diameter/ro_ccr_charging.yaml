@@ -1,0 +1,67 @@
+test_case:
+  id: "TC_UNIT_DIAMETER_RO_001"
+  title: "mod_diameter Unit Test - Ro Credit-Control-Request/Answer Round Trip"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 32.299 / RFC 4006"
+  timeout_seconds: 10
+
+# See sh_udr_profile_fetch.yaml for why "sut" is triggered via ESL rather
+# than a SIP dial: the sandbox's own "ro_ccr" extension (9002) is what
+# run_integration.sh's scenario_ro_ok exercises.
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "DIAMETER_AS"
+  host: "127.0.0.1"
+  diameter_port: 3869
+
+topology:
+  emulated_nodes:
+    - name: "OCS_RO_STUB"
+      type: "DIAMETER_SERVER"
+      interface: "Ro"
+      # The sandbox has exactly one ConnectPeer, hardcoded to expect the peer
+      # identity "hss.mmtel.test" for every application (Sh and Ro alike) --
+      # see fs_sandbox/freeDiameter.conf. A different identity here fails
+      # freeDiameter's peer-identity check and the connection gets dropped.
+      identity: "hss.mmtel.test"
+      ip: "127.0.0.1"
+      port: 3868
+
+scenario:
+  - step: 1
+    actor: "sut"
+    action: "send request"
+    protocol: "DIAMETER"
+    type: "CCR"
+    destination: "OCS_RO_STUB"
+
+  - step: 2
+    actor: "OCS_RO_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "CCR"
+    assertions:
+      # cc_request_type/cc_request_number are unset channel vars on the bare
+      # "originate loopback/9002/default" trigger the sandbox dialplan uses
+      # (same as run_integration.sh's scenario_ro_ok), so they likely arrive
+      # as 0 -- picked because it's both a plausible default and one of the
+      # few AVP names the compiler's AVP_DEFINITIONS dictionary knows (an
+      # unknown name fails AVP lookup on the wire, not just the assertion).
+      - avp: "CC-Request-Number"
+        expected: 0
+
+  - step: 3
+    actor: "OCS_RO_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "CCA"
+    avps:
+      Result-Code: 2001
+      # CC-Time is a compiler-level shortcut (see AsyncDiameterServer._create_response)
+      # that auto-wraps into the real Multiple-Services-Credit-Control /
+      # Granted-Service-Unit grouped AVP structure a real Ro CCA needs.
+      CC-Time: 60
+
+verifications:
+  - check: "diameter_flow_complete"
+    expected_status: "SUCCESS"

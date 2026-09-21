@@ -1,0 +1,61 @@
+test_case:
+  id: "TC_UNIT_DIAMETER_SH_001"
+  title: "mod_diameter Unit Test - Sh User-Data-Request/Answer Round Trip"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 29.328 / RFC 6733"
+  timeout_seconds: 10
+
+# The SUT's sandbox has no mod_sofia (its own bash harness drives every
+# scenario over ESL "originate loopback/<ext>/default", never a wire SIP
+# call) -- there's nothing for a SIP actor to dial. The "sut" step below is
+# driven by ModuleSandboxAdapter triggering the sandbox's own "sh_udr"
+# dialplan extension (9001 -> diameter_request app=Sh command=UDR), matching
+# exactly what run_integration.sh's scenario_sh_ok does.
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "DIAMETER_AS"
+  host: "127.0.0.1"
+  diameter_port: 3869
+
+topology:
+  emulated_nodes:
+    - name: "HSS_SH_STUB"
+      type: "DIAMETER_SERVER"
+      interface: "Sh"
+      identity: "hss.mmtel.test"
+      ip: "127.0.0.1"
+      port: 3868
+
+scenario:
+  - step: 1
+    actor: "sut"
+    action: "send request"
+    protocol: "DIAMETER"
+    type: "UDR"
+    destination: "HSS_SH_STUB"
+
+  - step: 2
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "UDR"
+    assertions:
+      # sip_to_uri on a bare "originate loopback/9001/default" is whatever
+      # FreeSWITCH derives for the dialed extension, not a real IMPU -- only
+      # assert the mandatory AVP the dialplan's <command> template always
+      # emits, not its runtime value.
+      - avp: "Data-Reference"
+        expected: 0
+
+  - step: 3
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "UDA"
+    avps:
+      Result-Code: 2001
+      User-Data: "<Sh-Data><RepositoryData><ServiceIndication>mmtel</ServiceIndication></RepositoryData></Sh-Data>"
+
+verifications:
+  - check: "diameter_flow_complete"
+    expected_status: "SUCCESS"

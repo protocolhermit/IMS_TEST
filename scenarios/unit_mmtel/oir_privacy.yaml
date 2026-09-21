@@ -1,0 +1,75 @@
+test_case:
+  id: "TC_UNIT_MMTEL_OIR_001"
+  title: "MMTel AS Unit Test - Originating Identity Presentation Restriction (OIR)"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 24.607 / TS 29.328"
+  timeout_seconds: 15
+
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "MMTEL_AS"
+  host: "127.0.0.1"
+  sip_port: 5080
+
+topology:
+  emulated_nodes:
+    - name: "S_CSCF_STUB"
+      type: "SIP_PROXY"
+      ip: "127.0.0.1"
+      port: 5060
+
+    - name: "HSS_SH_STUB"
+      type: "DIAMETER_SERVER"
+      interface: "Sh"
+      ip: "127.0.0.1"
+      port: 3868
+
+scenario:
+  - step: 1
+    actor: "S_CSCF_STUB"
+    action: "send request"
+    protocol: "SIP"
+    type: "INVITE"
+    destination: "sut"
+    headers:
+      Route: "<sip:mmtel@127.0.0.1:5080;lr;mode=orig>"
+      From: "<sip:erin@ims.example.com>;tag=2222"
+      To: "<sip:alice@ims.example.com>"
+      Privacy: "id"
+      P-Asserted-Identity: "<sip:erin@ims.example.com>"
+      P-Served-User: "<sip:erin@ims.example.com>;sescase=orig;regstate=reg"
+
+  - step: 2
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "UDR"
+    assertions:
+      - avp: "Data-Reference"
+        expected: 0
+
+  - step: 3
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "UDA"
+    avps:
+      Result-Code: 2001
+      User-Data: "<OriginatingIdentityPresentationRestriction><Active>true</Active><DefaultBehaviour>presentation-restricted</DefaultBehaviour></OriginatingIdentityPresentationRestriction>"
+
+  - step: 4
+    actor: "S_CSCF_STUB"
+    action: "receive request"
+    protocol: "SIP"
+    type: "INVITE"
+    assertions:
+      - header: "Privacy"
+        matches: ".*id.*"
+      - header: "From"
+        matches: ".*Anonymous.*"
+      - header: "P-Asserted-Identity"
+        exists: true
+
+verifications:
+  - check: "sip_flow_complete"
+    expected_status: "SUCCESS"

@@ -1,0 +1,45 @@
+test_case:
+  id: "TC_UNIT_MRF_CONF_001"
+  title: "MRF Unit Test - Ad-hoc Conference Factory Join over Mr"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 24.605 / TS 24.147 (Mr/Mr')"
+  timeout_seconds: 15
+
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "MRF"
+  host: "127.0.0.1"
+  sip_port: 5080
+
+topology:
+  emulated_nodes:
+    - name: "MMTEL_AS_STUB"
+      type: "SIP_PROXY"
+      ip: "127.0.0.1"
+      port: 5060
+
+scenario:
+  - step: 1
+    actor: "MMTEL_AS_STUB"
+    action: "send request"
+    protocol: "SIP"
+    type: "INVITE"
+    destination: "sut"
+    headers:
+      From: "<sip:erin@ims.example.com>;tag=9999"
+      Request-URI: "sip:conf-factory@mrf.example.com"
+      P-Asserted-Identity: "<sip:erin@ims.example.com>"
+      P-Charging-Vector: "icid-value=mrf-conf-001"
+
+  - step: 2
+    actor: "MMTEL_AS_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "200"
+    assertions:
+      - header: "Contact"
+        matches: ".*mmtel-adhoc-.*"
+
+verifications:
+  - check: "sip_flow_complete"
+    expected_status: "SUCCESS"

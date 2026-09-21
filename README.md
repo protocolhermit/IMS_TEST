@@ -72,6 +72,10 @@ IMS_TEST/
 │   └── telemetry/              # Tshark capture, RTP MOS, Mermaid diagrams
 ├── scenarios/                  # Reference YAML test suites
 │   ├── unit_mmtel/             # MMTel Application Server unit tests
+│   ├── unit_atcf/              # ATCF/ATGW (SRVCC access-leg anchor) unit tests
+│   ├── unit_diameter/          # mod_diameter Sh/Ro protocol unit tests
+│   ├── unit_mrf/               # MRF (IVR/conference over Mr) unit tests
+│   ├── unit_mgcf/              # MGCF/IMS-MGW (PS-CS breakout) unit tests
 │   └── composite_core/         # Composite core VoLTE/VoNR scenarios
 ├── tests/                      # Automated test suite (pytest)
 ├── pyproject.toml              # Build metadata & dependencies
@@ -82,7 +86,29 @@ IMS_TEST/
 
 ## Reference Scenarios
 
-- **`scenarios/unit_mmtel/cdiv_cfu.yaml`**: MMTel AS Communication Diversion (CDIV / CFU) unit test over ISC SIP and Diameter Sh interfaces (3GPP TS 24.604 / TS 29.328).
+### mod_mmtel (MMTEL_AS)
+- **`scenarios/unit_mmtel/cdiv_cfu.yaml`**: Communication Diversion (CDIV / CFU) over ISC SIP and Diameter Sh (3GPP TS 24.604 / TS 29.328).
+- **`scenarios/unit_mmtel/oir_privacy.yaml`**: Originating Identity Presentation Restriction (OIR) — `Privacy: id` strips PAI / sets `From: Anonymous` (3GPP TS 24.607 / TS 29.328).
+- **`scenarios/unit_mmtel/acr_barring.yaml`**: Anonymous Communication Rejection (ACR) — anonymous caller to an ACR-enabled subscriber gets 433 (3GPP TS 24.611 / TS 29.328).
+- **`scenarios/unit_mmtel/emergency_bypass.yaml`**: An emergency-marked call bypasses outgoing communication barring (3GPP TS 24.229 / TS 22.101).
+
+### mod_atcf (ATCF)
+- **`scenarios/unit_atcf/access_anchor.yaml`**: Access-leg media anchoring on an originating INVITE (3GPP TS 23.237 / TS 24.237).
+- **`scenarios/unit_atcf/srvcc_handover.yaml`**: STN-SR-triggered SRVCC handover swaps the anchored leg to the target MSC Server (3GPP TS 23.237 / TS 24.237).
+
+### mod_diameter (DIAMETER_AS)
+- **`scenarios/unit_diameter/sh_udr_profile_fetch.yaml`**: Sh User-Data-Request/Answer round trip against an HSS stub (3GPP TS 29.328).
+- **`scenarios/unit_diameter/ro_ccr_charging.yaml`**: Ro Credit-Control-Request Initial/Terminate round trip against an OCS stub (3GPP TS 32.299 / RFC 4006).
+- **`scenarios/unit_diameter/sh_pnr_push.yaml`**: Inbound Sh Push-Notification-Request, auto-answered with PNA (3GPP TS 29.328).
+
+### mod_mrf (MRF)
+- **`scenarios/unit_mrf/ivr_announcement.yaml`**: IVR announcement playback dispatch over the Mr interface (3GPP TS 23.333 / TS 24.147).
+- **`scenarios/unit_mrf/conference_join.yaml`**: Ad-hoc conference factory join over the Mr interface (3GPP TS 24.605 / TS 24.147).
+
+### mod_mgcf_mgw (MGCF)
+- **`scenarios/unit_mgcf/cs_breakout_routing.yaml`**: PS-to-CS breakout routing decision to a CS gateway (3GPP TS 29.163).
+
+### Composite core
 - **`scenarios/composite_core/volte_basic_call.yaml`**: Full composite core VoLTE session establishment between Alice and Bob via P-CSCF and S-CSCF (3GPP TS 24.229).
 
 ---

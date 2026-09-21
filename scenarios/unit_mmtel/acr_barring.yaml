@@ -1,0 +1,70 @@
+test_case:
+  id: "TC_UNIT_MMTEL_ACR_001"
+  title: "MMTel AS Unit Test - Anonymous Call Rejection (ACR)"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 24.611 / TS 29.328"
+  timeout_seconds: 15
+
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "MMTEL_AS"
+  host: "127.0.0.1"
+  sip_port: 5080
+
+topology:
+  emulated_nodes:
+    - name: "S_CSCF_STUB"
+      type: "SIP_PROXY"
+      ip: "127.0.0.1"
+      port: 5060
+
+    - name: "HSS_SH_STUB"
+      type: "DIAMETER_SERVER"
+      interface: "Sh"
+      ip: "127.0.0.1"
+      port: 3868
+
+scenario:
+  - step: 1
+    actor: "S_CSCF_STUB"
+    action: "send request"
+    protocol: "SIP"
+    type: "INVITE"
+    destination: "sut"
+    headers:
+      Route: "<sip:mmtel@127.0.0.1:5080;lr;mode=term>"
+      From: "<sip:anonymous@anonymous.invalid>;tag=3333"
+      To: "<sip:dave@ims.example.com>"
+      Privacy: "id"
+      P-Served-User: "<sip:dave@ims.example.com>;sescase=term;regstate=reg"
+
+  - step: 2
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "UDR"
+    assertions:
+      - avp: "Data-Reference"
+        expected: 0
+
+  - step: 3
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "UDA"
+    avps:
+      Result-Code: 2001
+      User-Data: "<AnonymousCommunicationRejection><Active>true</Active></AnonymousCommunicationRejection>"
+
+  - step: 4
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "433"
+    assertions:
+      - header: "Status-Line"
+        matches: ".*433.*"
+
+verifications:
+  - check: "sip_flow_complete"
+    expected_status: "SUCCESS"

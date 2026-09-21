@@ -182,16 +182,22 @@ test_case:
 
 
 def test_cli_run_full_execution(tmp_path: Path):
+    # sut.component "MMTEL" has no registered tests/fs_sandbox (real component
+    # names are "MMTEL_AS", "ATCF", "DIAMETER_AS" -- see
+    # ims_test.runtime.sut_adapters.module_sandbox.SANDBOXES), so this
+    # exercises the compile/report pipeline honestly reporting FAILED rather
+    # than pretending a real SUT ran, while still producing every artifact.
     scenario = tmp_path / "full_scenario.yaml"
     scenario.write_text(FULL_SCENARIO_YAML, encoding="utf-8")
     report_dir = tmp_path / "report_out"
     result = runner.invoke(app, ["run", str(scenario), "--report-dir", str(report_dir)])
-    assert result.exit_code == 0
-    assert "completed successfully" in result.stdout
+    assert result.exit_code == 1
+    assert "FAILED" in result.stdout
+    assert "No tests/fs_sandbox exists yet for sut.component" in result.stdout
     assert "Allocating network ports" in result.stdout
     assert "Compiling protocol test artifacts" in result.stdout
 
-    # Verify report artifacts
+    # Verify report artifacts were still produced despite the SUT not running
     assert (report_dir / "call_flow.md").is_file()
     assert (report_dir / "summary.json").is_file()
     assert (report_dir / "sipp" / "UE_A.xml").is_file()
