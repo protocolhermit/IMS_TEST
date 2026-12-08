@@ -42,6 +42,7 @@ class ActionType(str, Enum):
 class HeaderAssertion(BaseModel):
     header: Optional[str] = None
     matches: Optional[str] = None
+    not_matches: Optional[str] = None  # fails if the regex matches
     equals: Optional[str] = None
     exists: Optional[bool] = None
 

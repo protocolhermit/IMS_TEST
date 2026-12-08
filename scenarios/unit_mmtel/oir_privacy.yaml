@@ -129,6 +129,11 @@ scenario:
       # ...and it is the caller's real identity, not an anonymous stand-in.
       - header: "P-Asserted-Identity"
         matches: ".*\\+15550010@.*"
+      # STIR Identity at most once (sofia once emitted it twice). A hdr search
+      # only sees the first occurrence, so scan the whole message; absent
+      # passes, since signing only runs when /tmp/mm_fs/stir/leaf.key exists.
+      - header: "Request-Line"
+        not_matches: "[[:space:]]Identity:.*[[:space:]]Identity:"
 
   - step: 8
     actor: "SCSCF_EGRESS_STUB"

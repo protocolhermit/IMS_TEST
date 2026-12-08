@@ -387,3 +387,9 @@ def test_exists_false_needs_nonempty_match():
     tag = _format_assertion(HeaderAssertion(header="Remote-Party-ID", exists=False))[0]
     assert 'regexp=".+"' in tag and 'check_it_inverse="true"' in tag
 
+
+def test_not_matches_is_inverse_check():
+    from ims_test.compiler.sipp import _format_assertion
+    from ims_test.dsl.models import HeaderAssertion
+    tag = _format_assertion(HeaderAssertion(header="Request-Line", not_matches="x"))[0]
+    assert 'regexp="x"' in tag and 'search_in="msg"' in tag and 'check_it_inverse="true"' in tag

@@ -182,6 +182,8 @@ def _format_assertion(ass: Union[HeaderAssertion, AVPAssignment], index: int = 0
         where = f'search_in="hdr" header={_attr(ass.header)}'
     if ass.matches:
         regexp, check = ass.matches, 'check_it="true"'
+    elif ass.not_matches:
+        regexp, check = ass.not_matches, 'check_it_inverse="true"'
     elif ass.equals is not None:
         # sipp hands a hdr search the text after the header name, colon
         # included (": value"), so a bare ^value$ could never match.
