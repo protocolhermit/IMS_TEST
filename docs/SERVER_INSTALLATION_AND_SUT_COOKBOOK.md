@@ -296,13 +296,13 @@ pytest -v
 ### 3.2 Mode 2: Multi-IP Loopback Aliasing (`--net-mode=alias`)
 
 * **Best for:** Dedicated bare-metal or VM test servers where actors must use standard 3GPP ports (`5060`, `5080`, `3868`).
-* **Mechanism:** The framework automatically provisions `/32` IP addresses on the loopback (`lo`) interface during test execution and tears them down immediately afterward:
-  * `10.200.1.10/32` (`UE_ALICE:5060`)
-  * `10.200.1.50/32` (`HSS_SH_STUB:3868`)
-  * `10.200.1.100/32` (`SUT_MMTEL:5080`)
+* **Mechanism:** Every emulated node keeps the `ip`/`port` declared in the scenario's `topology.emulated_nodes` (SIPp clients bind it with `-i`). Any declared IP the host cannot already bind is added to `lo` as a `/32` before the peers start and removed at teardown (only the aliases that run added; `127.0.0.0/8` needs none). Two nodes declaring the same `ip:port` abort the run before `lo` is touched. Example topology:
+  * `UE_ALICE` → `ip: "10.200.1.10"`, `port: 5060`
+  * `HSS_SH_STUB` → `ip: "10.200.1.50"`, `port: 3868`
+  * The SUT side is unchanged: point its peer config (e.g. freeDiameter `ConnectPeer`) at these IPs yourself.
 * **Execution:**
   ```bash
-  sudo $(which ims-test) run scenarios/unit_mmtel/cdiv_cfu.yaml --net-mode=alias
+  sudo .venv/bin/ims-test run scenarios/unit_mmtel/cdiv_cfu.yaml --net-mode=alias
   ```
 
 ---

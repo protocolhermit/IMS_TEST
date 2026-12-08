@@ -261,3 +261,20 @@ def test_evaluate_log_contains():
     tc.verifications = [VerificationCheck(check="log_contains"), VerificationCheck(check="log_contains", pattern="(")]
     errs = _evaluate_verifications(tc, {}, {}, True, log)
     assert "missing pattern" in errs[0] and "bad pattern" in errs[1]
+
+
+def test_cli_run_rejects_unknown_net_mode(tmp_path: Path):
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text(VALID_YAML_CONTENT, encoding="utf-8")
+    result = runner.invoke(app, ["run", str(scenario), "--net-mode", "bogus"])
+    assert result.exit_code == 2
+    assert "Unsupported --net-mode" in result.stdout
+
+
+def test_cli_run_net_mode_from_env(tmp_path: Path):
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text(VALID_YAML_CONTENT, encoding="utf-8")
+    with patch("ims_test.cli.execute_scenario_async", new=AsyncMock(return_value={"status": "PASSED", "failures": []})) as ex:
+        result = runner.invoke(app, ["run", str(scenario), "-r", str(tmp_path / "r")], env={"IMS_NET_MODE": "alias"})
+    assert result.exit_code == 0, result.stdout
+    assert ex.call_args.kwargs["net_mode"] == "alias"

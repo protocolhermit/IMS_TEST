@@ -15,7 +15,7 @@ from ims_test.dsl.models import ActionType, ActorType, ProtocolType, SUTType, Te
 from ims_test.ai.synthesizer import synthesize_dsl_scenario
 from ims_test.ai.rca_engine import run_rca_diagnostic
 from ims_test.network.probe import probe_socket
-from ims_test.network.manager import NetworkManager
+from ims_test.network.manager import MODES as NET_MODES, NetworkManager
 from ims_test.compiler.sipp import compile_sipp_scenarios
 from ims_test.compiler.seagull import compile_seagull_scenario
 from ims_test.compiler.py_diameter import AsyncDiameterServer, check_avp_assertions
@@ -177,14 +177,14 @@ def _evaluate_verifications(
     return errors
 
 
-async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, Any]:
+async def execute_scenario_async(tc: TestCase, report_dir: Path, net_mode: str = "port") -> Dict[str, Any]:
     """Execute scenario steps against a real SUT sandbox, spin up emulated peer
     servers, manage subprocess supervision, and collect telemetry."""
     report_dir.mkdir(parents=True, exist_ok=True)
     failures: List[str] = []
 
-    console.print("[bold cyan]1. Allocating network ports...[/bold cyan]")
-    net_mgr = NetworkManager(mode="port")
+    console.print(f"[bold cyan]1. Allocating network ports (net-mode={net_mode})...[/bold cyan]")
+    net_mgr = NetworkManager(mode=net_mode)
     local_ports: Dict[str, int] = {}
     for node in tc.topology.emulated_nodes:
         allocated = net_mgr.allocate_port(node.name, node.port)
@@ -213,6 +213,11 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, An
     sipp_results: Dict[str, Dict[str, Any]] = {}
     diameter_ok = False
     try:
+        # Inside the try so the finally's net_mgr.cleanup() removes any alias
+        # this added even if a later step blows up.
+        net_mgr.provision((n.name, n.ip, n.port) for n in tc.topology.emulated_nodes)
+        for cidr in net_mgr.added_aliases:
+            console.print(f"   - Added alias {cidr} on {net_mgr.interface}")
         console.print("[bold cyan]4. Starting background emulated peer servers...[/bold cyan]")
         for node in tc.topology.emulated_nodes:
             if node.type == ActorType.DIAMETER_SERVER:
@@ -408,8 +413,12 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, An
                     continue
                 else:
                     lp = local_ports.get(actor, 0)
+                    node = node_by_name.get(actor)
+                    # alias mode: the client binds its own declared IP, so the
+                    # SUT sees a distinct source address per actor.
+                    bind_ip = ["-i", node.ip] if net_mgr.mode == "alias" and node else []
                     cmd = [
-                        sipp_bin, "-sf", str(xml_path), f"{dest_host}:{dest_port}",
+                        sipp_bin, "-sf", str(xml_path), f"{dest_host}:{dest_port}", *bind_ip,
                         "-p", str(lp), "-m", "1", "-timeout", f"{tc.timeout_seconds}s",
                         "-timeout_error", "-nostdin", "-trace_err",
                         "-error_file", str(sipp_dir / f"{actor}_errors.log"),
@@ -498,7 +507,9 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, An
             getattr(srv, "assertion_errors", []) for srv in servers
         )
         await _teardown("packet capture", capture.stop())
-        net_mgr.cleanup()
+        net_err = net_mgr.cleanup()
+        if net_err:
+            failures.append(f"Teardown: network cleanup failed: {net_err}")
 
     failures.extend(_evaluate_verifications(tc, compiled_sipp, sipp_results, diameter_ok, sut_log))
 
@@ -545,8 +556,15 @@ def run(
     report_dir: Optional[Path] = typer.Option(
         None, "--report-dir", "-r", help="Directory to store test artifacts and reports"
     ),
+    net_mode: str = typer.Option(
+        "port", "--net-mode", envvar="IMS_NET_MODE",
+        help="Network isolation: port (rootless, ports >= 20000) or alias (declared ip:port, IPs added to lo; needs root)",
+    ),
 ):
     """Run an IMS test scenario."""
+    if net_mode not in NET_MODES:
+        console.print(f"[bold red]Unsupported --net-mode {net_mode!r}; choose one of: {', '.join(NET_MODES)}[/bold red]")
+        raise typer.Exit(code=2)
     try:
         tc = load_yaml_scenario(scenario_path)
         errors = validate_testcase(tc)
@@ -562,7 +580,7 @@ def run(
 
         out_report_dir = report_dir or Path(f"./reports/{tc.id}")
         console.print(f"[bold cyan]Running scenario '{tc.id}'...[/bold cyan]")
-        summary = asyncio.run(execute_scenario_async(tc, out_report_dir))
+        summary = asyncio.run(execute_scenario_async(tc, out_report_dir, net_mode=net_mode))
         console.print(f"[bold green]Report and artifacts saved to: {out_report_dir}[/bold green]")
         if summary["status"] == "PASSED":
             console.print(f"[bold green]✓ Scenario '{tc.id}' PASSED[/bold green]")
