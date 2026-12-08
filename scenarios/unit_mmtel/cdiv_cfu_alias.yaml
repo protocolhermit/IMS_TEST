@@ -1,7 +1,10 @@
-# Alias-mode variant of cdiv_cfu.yaml: S_CSCF_STUB sends from 10.200.1.10,
-# which is not bindable by default, so `--net-mode=alias` must add it to lo
-# (and remove it at teardown). Needs root:
+# Alias/netns variant of cdiv_cfu.yaml: S_CSCF_STUB sends from 10.200.1.10,
+# which is not bindable by default. `--net-mode=alias` adds it to lo;
+# `--net-mode=netns` gives S_CSCF_STUB its own namespace on bridge ims-br0
+# and it reaches the SUT via the 10.200.1.254 gateway (DNAT to 127.0.0.1).
+# Both remove what they set up at teardown. Needs root:
 #   sudo .venv/bin/ims-test run scenarios/unit_mmtel/cdiv_cfu_alias.yaml --net-mode=alias
+#   sudo .venv/bin/ims-test run scenarios/unit_mmtel/cdiv_cfu_alias.yaml --net-mode=netns
 # The egress and HSS stubs stay on 127.0.0.1 because the sandbox's egress
 # gateway proxy and freeDiameter ConnectPeer are hardwired to it.
 test_case:

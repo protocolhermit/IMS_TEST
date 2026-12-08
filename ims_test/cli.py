@@ -15,7 +15,7 @@ from ims_test.dsl.models import ActionType, ActorType, ProtocolType, SUTType, Te
 from ims_test.ai.synthesizer import synthesize_dsl_scenario
 from ims_test.ai.rca_engine import run_rca_diagnostic
 from ims_test.network.probe import probe_socket
-from ims_test.network.manager import MODES as NET_MODES, NetworkManager
+from ims_test.network.manager import BRIDGE, MODES as NET_MODES, NetworkError, NetworkManager, is_loopback
 from ims_test.compiler.sipp import compile_sipp_scenarios
 from ims_test.compiler.seagull import compile_seagull_scenario
 from ims_test.compiler.py_diameter import AsyncDiameterServer, check_avp_assertions
@@ -201,8 +201,9 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path, net_mode: str =
 
     console.print("[bold cyan]3. Initializing packet capture (dumpcap)...[/bold cyan]")
     pcap_file = report_dir / f"{tc.id}_traffic.pcap"
+    # Started once the network is provisioned, so netns mode can also listen
+    # on the bridge (traffic to/from a namespace never touches lo).
     capture = PacketCapture(output_pcap=pcap_file, interface="lo")
-    await capture.start()
 
     servers = []          # flat list, used for generic stop()/assertion collection
     servers_by_node = {}  # node.name -> server instance, so results can be matched back to a specific actor
@@ -215,9 +216,26 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path, net_mode: str =
     try:
         # Inside the try so the finally's net_mgr.cleanup() removes any alias
         # this added even if a later step blows up.
+        if net_mgr.mode == "netns":
+            # ponytail: Diameter/HTTP2 stubs are sockets inside this Python
+            # process; moving one into a namespace needs a per-thread setns()
+            # (os.setns is 3.12+, ctypes otherwise). Add when a SUT config
+            # actually dials a stub on a non-loopback IP.
+            stuck = [
+                n.name for n in tc.topology.emulated_nodes
+                if n.type in (ActorType.DIAMETER_SERVER, ActorType.HTTP2_SBA_SERVER) and not is_loopback(n.ip)
+            ]
+            if stuck:
+                raise NetworkError(
+                    f"netns mode can't isolate in-process stubs {stuck}; keep them on 127.0.0.1"
+                )
         net_mgr.provision((n.name, n.ip, n.port) for n in tc.topology.emulated_nodes)
         for cidr in net_mgr.added_aliases:
             console.print(f"   - Added alias {cidr} on {net_mgr.interface}")
+        for actor, ns in net_mgr.namespaces.items():
+            console.print(f"   - {actor} isolated in netns {ns} (gateway {net_mgr.gateways[actor]} via {BRIDGE})")
+        capture.interface = net_mgr.capture_interfaces
+        await capture.start()
         console.print("[bold cyan]4. Starting background emulated peer servers...[/bold cyan]")
         for node in tc.topology.emulated_nodes:
             if node.type == ActorType.DIAMETER_SERVER:
@@ -405,7 +423,7 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path, net_mode: str =
                         "-timeout_error", "-nostdin", "-trace_err",
                         "-error_file", str(sipp_dir / f"{actor}_errors.log"),
                     ]
-                    proc = await supervisor.spawn_daemon(actor, cmd, log_path=sipp_dir / f"{actor}.log")
+                    proc = await supervisor.spawn_daemon(actor, net_mgr.wrap(actor, cmd), log_path=sipp_dir / f"{actor}.log")
                     console.print(f"   - Spawned SIPp actor [bold]{actor}[/bold] (UAS) listening on {listen_port}")
                     await asyncio.sleep(0.5)  # let it bind before a client actor dials the SUT
                 elif dest_port is None:
@@ -416,15 +434,16 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path, net_mode: str =
                     node = node_by_name.get(actor)
                     # alias mode: the client binds its own declared IP, so the
                     # SUT sees a distinct source address per actor.
-                    bind_ip = ["-i", node.ip] if net_mgr.mode == "alias" and node else []
+                    bind_ip = ["-i", node.ip] if net_mgr.mode in ("alias", "netns") and node else []
+                    actor_dest = net_mgr.sut_host_for(actor, dest_host)
                     cmd = [
-                        sipp_bin, "-sf", str(xml_path), f"{dest_host}:{dest_port}", *bind_ip,
+                        sipp_bin, "-sf", str(xml_path), f"{actor_dest}:{dest_port}", *bind_ip,
                         "-p", str(lp), "-m", "1", "-timeout", f"{tc.timeout_seconds}s",
                         "-timeout_error", "-nostdin", "-trace_err",
                         "-error_file", str(sipp_dir / f"{actor}_errors.log"),
                     ]
-                    proc = await supervisor.spawn_daemon(actor, cmd, log_path=sipp_dir / f"{actor}.log")
-                    console.print(f"   - Spawned SIPp actor [bold]{actor}[/bold] -p {lp} -> {dest_host}:{dest_port}")
+                    proc = await supervisor.spawn_daemon(actor, net_mgr.wrap(actor, cmd), log_path=sipp_dir / f"{actor}.log")
+                    console.print(f"   - Spawned SIPp actor [bold]{actor}[/bold] -p {lp} -> {actor_dest}:{dest_port}")
                 sipp_results[actor] = {"proc": proc}
 
         # Wait for every spawned SIPp actor to actually finish the call
@@ -558,7 +577,7 @@ def run(
     ),
     net_mode: str = typer.Option(
         "port", "--net-mode", envvar="IMS_NET_MODE",
-        help="Network isolation: port (rootless, ports >= 20000) or alias (declared ip:port, IPs added to lo; needs root)",
+        help="Network isolation: port (rootless, ports >= 20000), alias (declared ip:port, IPs added to lo; root) or netns (non-loopback actors in their own namespaces on bridge ims-br0; root)",
     ),
 ):
     """Run an IMS test scenario."""

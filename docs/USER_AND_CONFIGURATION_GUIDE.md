@@ -699,7 +699,7 @@ If **no API keys are configured**, `IMS_TEST` automatically falls back to its bu
 | `IMS_AI_PROVIDER` | `auto` (`gemini` > `openai` > `ollama` > `offline`) | Primary AI provider backend to use. |
 | `IMS_AI_MODEL` | Provider default (`gemini-2.0-flash`, `gpt-4o`) | Specific LLM model ID. |
 | `OLLAMA_BASE_URL`| `http://localhost:11434` | Endpoint URL for local Ollama service. |
-| `IMS_NET_MODE` | `port` | Network isolation mode (`port`, `alias`, `netns`). |
+| `IMS_NET_MODE` | `port` | Network isolation mode (`port`, `alias`, `netns`; the last two need root). |
 | `IMS_REPORT_DIR` | `./reports` | Base directory for test execution report folders. |
 
 ---

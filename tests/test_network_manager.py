@@ -90,4 +90,87 @@ def test_port_mode_provision_is_noop_and_bad_mode_rejected(monkeypatch):
     monkeypatch.setattr(NetworkManager, "_ip", lambda *a: pytest.fail("ip called in port mode"))
     NetworkManager(mode="port").provision([("A", "10.200.1.10", 5060), ("B", "10.200.1.10", 5060)])
     with pytest.raises(ValueError):
-        NetworkManager(mode="netns")
+        NetworkManager(mode="bogus")
+
+
+def _record_netns(monkeypatch, fail_on=None):
+    calls = []
+    def ip(self, *args):
+        calls.append(("ip",) + args)
+        if fail_on and fail_on in args:
+            raise NetworkError(f"boom {fail_on}")
+    monkeypatch.setattr(NetworkManager, "_ip", ip)
+    monkeypatch.setattr(NetworkManager, "_nft", lambda self, script: calls.append(("nft", script)))
+    monkeypatch.setattr(NetworkManager, "_sysctl", lambda self, k, v: calls.append(("sysctl", k, v)))
+    return calls
+
+
+def test_netns_isolates_non_loopback_actors_and_cleans_up(monkeypatch):
+    calls = _record_netns(monkeypatch)
+    net_mgr = NetworkManager(mode="netns")
+    net_mgr.provision([
+        ("S_CSCF_STUB", "10.200.1.10", 5060),
+        ("UE_B", "10.200.1.11", 5060),
+        ("HSS", "127.0.0.1", 3868),  # loopback: stays in the host namespace
+    ])
+    assert net_mgr.namespaces == {"S_CSCF_STUB": "ims-s-cscf-stub", "UE_B": "ims-ue-b"}
+    assert net_mgr.gateways == {"S_CSCF_STUB": "10.200.1.254", "UE_B": "10.200.1.254"}
+    assert ("ip", "link", "add", "ims-br0", "type", "bridge") in calls
+    assert [c for c in calls if c[:3] == ("ip", "addr", "add")] == [("ip", "addr", "add", "10.200.1.254/24", "dev", "ims-br0")]
+    assert ("sysctl", "net/ipv4/conf/ims-br0/route_localnet", "1") in calls
+    nft = [c[1] for c in calls if c[0] == "nft"][0]
+    assert 'iifname "ims-br0" ip daddr { 10.200.1.254 } dnat to 127.0.0.1' in nft
+    assert ("ip", "-n", "ims-s-cscf-stub", "addr", "add", "10.200.1.10/24", "dev", "imsp0") in calls
+    assert ("ip", "-n", "ims-ue-b", "route", "add", "default", "via", "10.200.1.254") in calls
+    assert not any("127.0.0.1" in c for c in calls if c[0] == "ip")
+
+    assert net_mgr.wrap("S_CSCF_STUB", ["sipp", "-x"]) == ["ip", "netns", "exec", "ims-s-cscf-stub", "sipp", "-x"]
+    assert net_mgr.wrap("HSS", ["x"]) == ["x"]
+    assert net_mgr.sut_host_for("S_CSCF_STUB", "127.0.0.1") == "10.200.1.254"
+    assert net_mgr.sut_host_for("S_CSCF_STUB", "192.0.2.5") == "192.0.2.5"
+    assert net_mgr.sut_host_for("HSS", "127.0.0.1") == "127.0.0.1"
+    assert net_mgr.capture_interfaces == "lo,ims-br0"
+
+    calls.clear()
+    assert net_mgr.cleanup() is None
+    assert calls == [
+        ("ip", "netns", "del", "ims-ue-b"),
+        ("ip", "netns", "del", "ims-s-cscf-stub"),
+        ("nft", "delete table ip ims_test\n"),
+        ("ip", "link", "del", "ims-br0"),
+    ]
+    assert net_mgr.namespaces == {} and net_mgr.capture_interfaces == "lo"
+
+
+def test_netns_all_loopback_touches_nothing(monkeypatch):
+    calls = _record_netns(monkeypatch)
+    net_mgr = NetworkManager(mode="netns")
+    net_mgr.provision([("A", "127.0.0.1", 5060), ("B", "127.0.0.1", 5070)])
+    assert calls == [] and net_mgr.namespaces == {}
+
+
+@pytest.mark.parametrize("endpoints, msg", [
+    ([("A", "10.200.1.10", 5060), ("B", "10.200.1.10", 5070)], "both use 10.200.1.10"),
+    ([("A", "10.200.1.254", 5060)], "reserved for the bridge gateway"),
+    ([("A", "fd00::10", 5060)], "only IPv4"),
+])
+def test_netns_rejects_bad_layouts_before_touching_host(monkeypatch, endpoints, msg):
+    calls = _record_netns(monkeypatch)
+    with pytest.raises(NetworkError, match=msg):
+        NetworkManager(mode="netns").provision(endpoints)
+    assert calls == []
+
+
+def test_netns_rolls_back_on_failure(monkeypatch):
+    calls = _record_netns(monkeypatch, fail_on="imsp1")
+    net_mgr = NetworkManager(mode="netns")
+    with pytest.raises(NetworkError):
+        net_mgr.provision([("A", "10.200.1.10", 1), ("B", "10.200.2.10", 1)])
+    undo = calls[calls.index(next(c for c in calls if "imsp1" in c)) + 1:]
+    assert undo == [
+        ("ip", "netns", "del", "ims-b"),
+        ("ip", "netns", "del", "ims-a"),
+        ("nft", "delete table ip ims_test\n"),
+        ("ip", "link", "del", "ims-br0"),
+    ]
+    assert net_mgr.namespaces == {}

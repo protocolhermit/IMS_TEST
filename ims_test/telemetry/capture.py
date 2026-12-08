@@ -10,7 +10,10 @@ class PacketCapture:
         self.proc: asyncio.subprocess.Process | None = None
 
     async def start(self):
-        cmd = ["dumpcap", "-i", self.interface, "-w", str(self.output_pcap), "-q"]
+        cmd = ["dumpcap"]
+        for iface in self.interface.split(","):  # "lo,ims-br0" -> one pcapng, both interfaces
+            cmd += ["-i", iface]
+        cmd += ["-w", str(self.output_pcap), "-q"]
         if self.filter_expr:
             cmd.extend(["-f", self.filter_expr])
         try:

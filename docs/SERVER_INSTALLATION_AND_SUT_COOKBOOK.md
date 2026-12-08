@@ -310,7 +310,16 @@ pytest -v
 ### 3.3 Mode 3: Linux Network Namespaces (`--net-mode=netns`)
 
 * **Best for:** Deep packet inspection, routing isolation, and testing overlapping IP pools.
-* **Mechanism:** Creates isolated Linux network namespaces (`netns_ue_a`, `netns_hss`) interconnected via `veth` pairs to a software bridge (`ims-br0`).
+* **Mechanism:** Every SIPp actor whose declared `ip` is not loopback gets its own namespace (`ims-<actor>`, e.g. `ims-s-cscf-stub`) with that IP on a `veth` pair attached to bridge `ims-br0`. The bridge holds a gateway on `.254` of each actor's `/24` (e.g. `10.200.1.254`) and is the actor's default route. Namespaced actors dial the SUT at that gateway, which an nftables rule (table `ims_test`) DNATs to `127.0.0.1` with `route_localnet` enabled on the bridge, so a SUT bound to loopback works unchanged. Packet capture listens on `lo` and `ims-br0`. Teardown deletes the namespaces, the nft table and the bridge.
+* **Limits:**
+  * Nodes on `127.x` stay in the host namespace. Loopback is per-namespace, and a SUT that dials peers at `127.0.0.1` can only find them there.
+  * The in-process Diameter/HTTP2 stubs must stay on loopback (the run aborts otherwise). IPv4 only, and `.254` is reserved.
+  * A non-loopback SUT host isn't reachable from a namespace; the host sets up no forwarding/masquerade.
+  * A run that crashed may leave state behind. Remove only what IMS_TEST created: `for n in $(ip netns list | awk '/^ims-/{print $1}'); do sudo ip netns del "$n"; done; sudo nft delete table ip ims_test; sudo ip link del ims-br0`.
+* **Execution:**
+  ```bash
+  sudo .venv/bin/ims-test run scenarios/unit_mmtel/cdiv_cfu_alias.yaml --net-mode=netns
+  ```
 
 ---
 
