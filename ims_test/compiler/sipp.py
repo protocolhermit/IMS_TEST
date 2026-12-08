@@ -1,6 +1,7 @@
 """SIPp XML Scenario Generator and Dynamic Data Compiler."""
 from pathlib import Path
 import re
+from xml.sax.saxutils import escape
 from typing import Dict, List, Optional, Union
 from ims_test.dsl.models import (
     ActionType,
@@ -52,6 +53,11 @@ SIP_STATUS_REASONS = {
 }
 
 
+def _attr(value: str) -> str:
+    """Double-quoted, XML-escaped attribute value (sipp decodes the entities)."""
+    return '"' + escape(str(value), {'"': "&quot;"}) + '"'
+
+
 def _request_uri_for_step(step: ScenarioStep) -> str:
     """Derives the Request-Line target for a SEND_REQUEST step.
 
@@ -77,7 +83,7 @@ def _request_uri_for_step(step: ScenarioStep) -> str:
     return "sip:[service]@[remote_ip]:[remote_port]"
 
 
-def _generate_sip_message_content(step: ScenarioStep, actor_name: str) -> str:
+def _generate_sip_message_content(step: ScenarioStep, actor_name: str, to_tag: bool = False) -> str:
     lines: List[str] = []
 
     if step.action == ActionType.SEND_REQUEST:
@@ -125,7 +131,12 @@ def _generate_sip_message_content(step: ScenarioStep, actor_name: str) -> str:
         lines.append(f"SIP/2.0 {status_code_str} {reason}")
         lines.append("[last_Via:]")
         lines.append("[last_From:]")
-        lines.append("[last_To:]")
+        # A UAS's non-100 response to an initial INVITE creates the dialog,
+        # so it must add its own To-tag (SIPp's stock uas.xml idiom) or the
+        # caller can't ACK it. ponytail: keyed on "last request received was
+        # an INVITE", so an in-dialog re-INVITE would get a second tag; add a
+        # dialog-state check when a scenario needs re-INVITE handling.
+        lines.append("[last_To:];tag=[pid]SIPpTag01[call_number]" if to_tag else "[last_To:]")
         lines.append("[last_Call-ID:]")
         lines.append("[last_CSeq:]")
 
@@ -162,20 +173,30 @@ def _format_assertion(ass: Union[HeaderAssertion, AVPAssignment], index: int = 0
     # only the assignment itself -- is fatal); a trailing <log> that reads it
     # back satisfies that check and doubles as a useful trace of what matched.
     assign_to = f"ims_test_m{index}"
-    tag = None
-    if isinstance(ass, HeaderAssertion) and ass.header:
-        if ass.matches:
-            tag = f'<ereg regexp="{ass.matches}" search_in="hdr" header="{ass.header}" check_it="true" assign_to="{assign_to}"/>'
-        elif ass.equals is not None:
-            escaped = re.escape(ass.equals)
-            tag = f'<ereg regexp="^{escaped}$" search_in="hdr" header="{ass.header}" check_it="true" assign_to="{assign_to}"/>'
-        elif ass.exists is True:
-            tag = f'<ereg regexp=".*" search_in="hdr" header="{ass.header}" check_it="true" assign_to="{assign_to}"/>'
-        elif ass.exists is False:
-            tag = f'<ereg regexp=".*" search_in="hdr" header="{ass.header}" check_it_inverse="true" assign_to="{assign_to}"/>'
-    if tag is None:
+    if not (isinstance(ass, HeaderAssertion) and ass.header):
         return None
-    return [tag, f'<log message="{ass.header}: [${assign_to}]"/>']
+    # The start line is not a header; sipp can only see it via search_in="msg".
+    if ass.header.lower() in ("status-line", "request-line"):
+        where = 'search_in="msg"'
+    else:
+        where = f'search_in="hdr" header={_attr(ass.header)}'
+    if ass.matches:
+        regexp, check = ass.matches, 'check_it="true"'
+    elif ass.equals is not None:
+        # sipp hands a hdr search the text after the header name, colon
+        # included (": value"), so a bare ^value$ could never match.
+        regexp, check = rf"^:\s*{re.escape(ass.equals)}\s*$", 'check_it="true"'
+    elif ass.exists is True:
+        regexp, check = ".*", 'check_it="true"'
+    elif ass.exists is False:
+        # sipp searches '' for an absent header, and ".*" matches '' -- so the
+        # inverse check must need at least one char (a present header always
+        # yields ": value").
+        regexp, check = ".+", 'check_it_inverse="true"'
+    else:
+        return None
+    tag = f'<ereg regexp={_attr(regexp)} {where} {check} assign_to="{assign_to}"/>'
+    return [tag, f'<log message={_attr(f"{ass.header}: [${assign_to}]")}/>']
 
 
 def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, Path]:
@@ -206,10 +227,16 @@ def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, P
             f'<scenario name="{actor}">',
         ]
         assertion_idx = 0  # assign_to must be unique across the whole compiled scenario
+        last_recv_request: Optional[str] = None
 
         for step in actor_steps:
             if step.action in (ActionType.SEND_REQUEST, ActionType.SEND_RESPONSE):
-                msg = _generate_sip_message_content(step, actor)
+                to_tag = (
+                    step.action == ActionType.SEND_RESPONSE
+                    and str(last_recv_request).upper() == "INVITE"
+                    and str(step.type) != "100"
+                )
+                msg = _generate_sip_message_content(step, actor, to_tag)
                 xml_lines.append("  <send>")
                 xml_lines.append("    <![CDATA[")
                 xml_lines.append(msg)
@@ -238,6 +265,7 @@ def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, P
 
             elif step.action == ActionType.RECEIVE_REQUEST:
                 method = step.type
+                last_recv_request = str(method)
                 action_tags = []
                 if step.assertions:
                     for ass in step.assertions:

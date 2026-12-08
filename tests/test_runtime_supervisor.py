@@ -106,3 +106,66 @@ async def test_runtime_exports():
     assert ExportedBaseSUT is BaseSUTAdapter
     assert ExportedFreeSwitch is FreeSwitchAdapter
     assert ExportedExternal is ExternalAdapter
+
+
+@pytest.mark.asyncio
+async def test_module_sandbox_refuses_busy_esl_port():
+    import dataclasses
+    from ims_test.runtime.sut_adapters.module_sandbox import ModuleSandboxAdapter
+    srv = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    adapter = ModuleSandboxAdapter("ATCF")
+    adapter.spec = dataclasses.replace(adapter.spec, esl_port=port)
+    with pytest.raises(RuntimeError, match="already in use"):
+        await adapter.start()
+    assert adapter.proc is None  # never launched
+    srv.close()
+
+
+def test_module_sandbox_captures_only_this_runs_log(tmp_path):
+    import asyncio
+    from ims_test.runtime.sut_adapters.module_sandbox import ModuleSandboxAdapter
+    adapter = ModuleSandboxAdapter("ATCF", log_dir=tmp_path)
+    adapter.fs_log_path = tmp_path / "freeswitch.log"
+    assert adapter.capture_run_log() is None  # no log yet
+    adapter.fs_log_path.write_text("old run\n")
+    adapter._log_offset = adapter.fs_log_path.stat().st_size  # what start() records
+    with open(adapter.fs_log_path, "a") as f:
+        f.write("this run\n")
+    assert adapter.capture_run_log() == "this run\n"
+    assert (tmp_path / "sut.log").read_text() == "this run\n"
+    adapter.fs_log_path.write_text("new\n")  # rotated: shorter than offset
+    assert adapter.capture_run_log() == "new\n"
+
+
+def test_module_sandbox_setup_api_reports_errors():
+    import asyncio
+    from ims_test.runtime.sut_adapters.module_sandbox import ModuleSandboxAdapter
+    adapter = ModuleSandboxAdapter("MMTEL_AS")
+    replies = {"good": "+OK registered\n", "bad": "-ERR no such command\n", "usage": "-USAGE: mmtel register ...\n"}
+    async def fake_fs_cli(cmd):
+        return replies[cmd]
+    adapter.fs_cli = fake_fs_cli
+    errs = asyncio.run(adapter.run_setup_api(["good", "bad", "usage"]))
+    assert len(errs) == 2 and "'bad'" in errs[0] and "'usage'" in errs[1]
+
+
+def test_module_sandbox_redis_cleaned_up_when_start_fails(tmp_path):
+    import asyncio, shutil, socket
+    import pytest
+    from ims_test.network.probe import probe_socket
+    from ims_test.runtime.sut_adapters.module_sandbox import ModuleSandboxAdapter
+    if not shutil.which("redis-server"):
+        pytest.skip("redis-server not installed")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    adapter = ModuleSandboxAdapter("MMTEL_AS", log_dir=tmp_path, redis_port=port)
+    adapter.start_script = tmp_path / "missing_start_fs.sh"  # sandbox start fails after redis is up
+
+    async def run():
+        with pytest.raises(FileNotFoundError):
+            await adapter.start()
+        return await probe_socket("127.0.0.1", port, timeout=0.5)
+    assert asyncio.run(run()) is False
+    assert adapter.redis_proc is None

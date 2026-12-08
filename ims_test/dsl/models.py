@@ -82,6 +82,15 @@ class SUTConfig(BaseModel):
     sip_port: Optional[int] = None
     diameter_port: Optional[int] = None
     components: Optional[List[SUTComponent]] = None
+    # Extra environment for the module sandbox's start_fs.sh (e.g. mod_mmtel's
+    # MM_CFG_OVERRIDE_SQL), applied on top of the caller's environment.
+    env: Dict[str, str] = Field(default_factory=dict)
+    # Throwaway redis-server on this port for the run, started before the
+    # sandbox (e.g. mod_mmtel's registration/reachability store, 6390).
+    redis_port: Optional[int] = None
+    # FreeSWITCH API commands (fs_cli -x) run once the sandbox is up, before
+    # any scenario step; a "-ERR" reply fails the run.
+    setup_api: List[str] = Field(default_factory=list)
 
 
 class EmulatedNode(BaseModel):
@@ -103,6 +112,7 @@ class VerificationCheck(BaseModel):
     threshold_percent: Optional[float] = None
     threshold_ms: Optional[float] = None
     min_score: Optional[float] = None
+    pattern: Optional[str] = None  # log_contains: regex searched in this run's SUT log
 
 
 class TestCase(BaseModel):

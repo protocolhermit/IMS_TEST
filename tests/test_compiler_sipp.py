@@ -230,14 +230,14 @@ def test_compile_sipp_multi_actor_and_assertions(tmp_path: Path):
     assert '<recv request="REGISTER">' in scscf_xml
     assert '<ereg regexp=".*" search_in="hdr" header="Path" check_it="true" assign_to="ims_test_m0"/>' in scscf_xml
     assert '<ereg regexp="icid-value=.*" search_in="hdr" header="P-Charging-Vector" check_it="true" assign_to="ims_test_m1"/>' in scscf_xml
-    assert '<ereg regexp="^<sip:alice@ims\.example\.com>$" search_in="hdr" header="To" check_it="true" assign_to="ims_test_m2"/>' in scscf_xml
+    assert '<ereg regexp="^:\s*&lt;sip:alice@ims\.example\.com&gt;\s*$" search_in="hdr" header="To" check_it="true" assign_to="ims_test_m2"/>' in scscf_xml
     assert "SIP/2.0 200 OK" in scscf_xml
 
     client_a_xml = compiled["CLIENT_A"].read_text()
     assert '<scenario name="CLIENT_A">' in client_a_xml
     assert "REGISTER sip:alice@ims.example.com SIP/2.0" in client_a_xml
     assert '<recv response="200"' in client_a_xml
-    assert '<ereg regexp="<sip:orig@scscf.ims.example.com:5060;lr>" search_in="hdr" header="Service-Route" check_it="true" assign_to="ims_test_m0"/>' in client_a_xml
+    assert '<ereg regexp="&lt;sip:orig@scscf.ims.example.com:5060;lr&gt;" search_in="hdr" header="Service-Route" check_it="true" assign_to="ims_test_m0"/>' in client_a_xml
     assert '<pause milliseconds="1000"/>' in client_a_xml
     assert '<exec play_pcap_audio="g711a.pcap"/>' in client_a_xml
 
@@ -340,4 +340,50 @@ def test_compile_sipp_case_insensitive_headers(tmp_path: Path):
     assert "Contact: <sip:[local_ip]:[local_port]>" not in server_b_xml
     assert "content-type: application/sdp" in server_b_xml
     assert "Content-Type: application/sdp" not in server_b_xml
+
+
+
+def test_format_assertion_escapes_and_handles_start_line():
+    import xml.etree.ElementTree as ET
+    from ims_test.compiler.sipp import _format_assertion
+    from ims_test.dsl.models import HeaderAssertion
+    tag, log = _format_assertion(HeaderAssertion(header="X", matches='a"b&c<d'), 0)
+    assert ET.fromstring(tag).get("regexp") == 'a"b&c<d'  # well-formed, round-trips
+    ET.fromstring(log)
+    status, _ = _format_assertion(HeaderAssertion(header="Status-Line", matches=".*433.*"), 1)
+    assert 'search_in="msg"' in status and "header=" not in status
+
+
+UAS_TO_TAG_YAML = """
+test_case:
+  id: "TC_UAS_TAG"
+  title: "UAS To-tag"
+  scope: "UNIT"
+sut: {type: "SINGLE_COMPONENT", component: "MMTEL_AS"}
+topology:
+  emulated_nodes:
+    - {name: "UAS", type: "SIP_PROXY", ip: "127.0.0.1", port: 5070}
+scenario:
+  - {step: 1, actor: "UAS", action: "receive request", protocol: "SIP", type: "INVITE"}
+  - {step: 2, actor: "UAS", action: "send response", protocol: "SIP", type: "100"}
+  - {step: 3, actor: "UAS", action: "send response", protocol: "SIP", type: "200"}
+  - {step: 4, actor: "UAS", action: "receive request", protocol: "SIP", type: "BYE"}
+  - {step: 5, actor: "UAS", action: "send response", protocol: "SIP", type: "200"}
+"""
+
+
+def test_compile_sipp_uas_final_response_to_invite_gets_to_tag(tmp_path: Path):
+    xml = compile_sipp_scenarios(load_yaml_scenario(UAS_TO_TAG_YAML), tmp_path)["UAS"].read_text()
+    sends = xml.split("<send>")[1:]
+    assert "[last_To:]\n" in sends[0]                                  # 100 Trying: no tag
+    assert "[last_To:];tag=[pid]SIPpTag01[call_number]" in sends[1]    # 200 to INVITE: dialog-forming
+    assert "[last_To:]\n" in sends[2] and ";tag=" not in sends[2].split("[last_To:]")[1].split("\n")[0]  # 200 to BYE
+
+
+def test_exists_false_needs_nonempty_match():
+    # sipp hands an absent header to the regex as '', which ".*" would match.
+    from ims_test.compiler.sipp import _format_assertion
+    from ims_test.dsl.models import HeaderAssertion
+    tag = _format_assertion(HeaderAssertion(header="Remote-Party-ID", exists=False))[0]
+    assert 'regexp=".+"' in tag and 'check_it_inverse="true"' in tag
 

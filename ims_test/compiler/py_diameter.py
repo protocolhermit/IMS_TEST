@@ -1,7 +1,9 @@
 """Pure-Python Async Diameter Server for Cx, Sh, Rx, Ro testing (RFC 6733 & 3GPP)."""
 import asyncio
 import logging
+import re
 import struct
+import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 from ims_test.dsl.models import ActionType, AVPAssignment, ProtocolType, ScenarioStep, TestCase
 
@@ -70,6 +72,17 @@ APPLICATION_IDS = {
     "RX": 16777236,
 }
 
+# Command code -> application a stub-originated request belongs to.
+# ponytail: RAR/ASR/STR/AAR assumed Rx; add Gx/Gy if a scenario ever needs them.
+COMMAND_APPLICATION = {
+    **{c: APPLICATION_IDS["CX"] for c in (300, 301, 302, 303, 304, 305)},
+    **{c: APPLICATION_IDS["SH"] for c in (306, 307, 308, 309)},
+    **{c: APPLICATION_IDS["RX"] for c in (265, 275, 274, 258)},
+    272: APPLICATION_IDS["RO"],
+    271: APPLICATION_IDS["RF"],
+}
+VENDOR_3GPP = 10415
+
 # Well-known AVPs: code -> (name, type, vendor_id, flags)
 AVP_DEFINITIONS = {
     "User-Name": {"code": 1, "type": "UTF8String", "vendor": 0, "flags": 0x40},
@@ -90,6 +103,7 @@ AVP_DEFINITIONS = {
     "Data-Reference": {"code": 703, "type": "Unsigned32", "vendor": 10415, "flags": 0xC0},
     "Server-Assignment-Type": {"code": 614, "type": "Unsigned32", "vendor": 10415, "flags": 0xC0},
     "Public-Identity": {"code": 601, "type": "UTF8String", "vendor": 10415, "flags": 0xC0},
+    "User-Identity": {"code": 700, "type": "Grouped", "vendor": 10415, "flags": 0xC0},
     "Experimental-Result-Code": {"code": 298, "type": "Unsigned32", "vendor": 0, "flags": 0x40},
     "Vendor-Specific-Application-Id": {"code": 260, "type": "Grouped", "vendor": 0, "flags": 0x40},
     "Host-IP-Address": {"code": 257, "type": "Address", "vendor": 0, "flags": 0x40},
@@ -140,7 +154,11 @@ class DiameterAVP:
                 flags = defn["flags"]
                 vid = defn.get("vendor") or vendor_id
             else:
-                code = int(name_or_code) if name_or_code.isdigit() else 999
+                if not name_or_code.isdigit():
+                    raise ValueError(
+                        f"unknown Diameter AVP {name_or_code!r}: add it to AVP_DEFINITIONS or use its numeric code"
+                    )
+                code = int(name_or_code)
         else:
             code = name_or_code
 
@@ -158,7 +176,18 @@ class DiameterAVP:
         return cls(code=code, data=raw_data, flags=flags, vendor_id=vid, name=avp_name)
 
     def get_value(self) -> Union[int, str, bytes]:
-        """Convert raw bytes to int, string, or keep as bytes."""
+        """Decode by the AVP's dictionary type; guess only for unknown AVPs."""
+        defn = AVP_DEFINITIONS.get(self.name or "")
+        avp_type = defn["type"] if defn and defn["code"] == self.code else None
+        if avp_type in ("Unsigned32", "Integer32") and len(self.data) == 4:
+            return struct.unpack("!i" if avp_type == "Integer32" else "!I", self.data)[0]
+        if avp_type in ("Grouped", "Address"):
+            return self.data
+        if avp_type is not None:  # UTF8String / DiameterIdentity / OctetString
+            try:
+                return self.data.decode("utf-8")
+            except UnicodeDecodeError:
+                return self.data
         if len(self.data) == 4:
             try:
                 return struct.unpack("!I", self.data)[0]
@@ -322,6 +351,24 @@ class DiameterMessage:
         )
 
 
+def check_avp_assertions(msg: "DiameterMessage", assertions: Optional[List[Any]]) -> List[str]:
+    """Evaluates a step's AVPAssignment assertions against a received message."""
+    errors: List[str] = []
+    for a in assertions or []:
+        if not isinstance(a, AVPAssignment):
+            continue
+        val = msg.get_avp_value(a.avp)
+        if val is None:
+            if a.expected is not None or a.matches is not None:
+                errors.append(f"{msg.command_name}: AVP {a.avp} missing")
+            continue
+        if a.expected is not None and str(val) != str(a.expected):
+            errors.append(f"{msg.command_name}: AVP {a.avp} expected {a.expected}, got {val}")
+        if a.matches is not None and not re.search(a.matches, str(val)):
+            errors.append(f"{msg.command_name}: AVP {a.avp} = {val!r} does not match /{a.matches}/")
+    return errors
+
+
 class AsyncDiameterServer:
     """Pure-Python Async Diameter Server for Cx, Sh, Rx, Ro testing."""
 
@@ -332,6 +379,7 @@ class AsyncDiameterServer:
         test_case: Optional[TestCase] = None,
         origin_host: str = "stub.ims.example.com",
         origin_realm: str = "ims.example.com",
+        actor: Optional[str] = None,
     ):
         self.host = host
         self.port = port
@@ -340,6 +388,8 @@ class AsyncDiameterServer:
         self.origin_realm = origin_realm
         self.server: Optional[asyncio.Server] = None
         self.is_running = False
+        self.actor = actor  # scenario node name; only that actor's steps are matched
+        self._consumed_steps: set = set()
         self.received_messages: List[DiameterMessage] = []
         self.assertion_errors: List[str] = []
         # Tracks the current peer connection so send_request() can push an
@@ -417,6 +467,12 @@ class AsyncDiameterServer:
         # (mod_mmtel's mm_charging.c validating a Ro CCA in particular) can
         # treat an answer missing them as unusable and report its own
         # request as TIMED OUT even though a reply genuinely arrived.
+        # RFC 6733 8.8: Session-Id, when present, MUST immediately follow
+        # the header -- freeDiameter's dictionaries enforce it as a fixed
+        # first-position AVP.
+        session_id = req.get_avp_value("Session-Id")
+        if session_id:
+            resp.add_avp("Session-Id", session_id)
         resp.add_avp("Origin-Host", self.origin_host)
         resp.add_avp("Origin-Realm", self.origin_realm)
 
@@ -458,11 +514,6 @@ class AsyncDiameterServer:
         if req.cmd_code == 280:  # Device-Watchdog
             resp.add_avp("Result-Code", 2001)
             return resp
-
-        # Preserve Session-Id if present
-        session_id = req.get_avp_value("Session-Id")
-        if session_id:
-            resp.add_avp("Session-Id", session_id)
 
         # RFC 4006's CC-Answer ABNF (section 3.2) marks Auth-Application-Id,
         # CC-Request-Type, and CC-Request-Number as mandatory ({ }), not
@@ -512,59 +563,86 @@ class AsyncDiameterServer:
 
         scenario = self.test_case.scenario
         req_cmd_name = req.command_name.upper()
+        answer_name = COMMAND_CODE_NAMES.get(req.cmd_code, (None, None))[1]
 
+        # Each request consumes the next unconsumed matching step, so a call
+        # with CCR-Initial then CCR-Terminate gets each step's own answer and
+        # assertions. Once all are consumed, the last match keeps answering
+        # (e.g. repeated CCR-Updates) without re-running its assertions.
+        candidates = []
         for idx, step in enumerate(scenario):
             if step.protocol != ProtocolType.DIAMETER:
                 continue
-
-            # Look for matching receive request step
+            if self.actor and step.actor != self.actor:
+                continue
+            step_type = step.type.upper()
+            if step.action == ActionType.RECEIVE_REQUEST and (
+                step_type == req_cmd_name or COMMAND_CODES.get(step_type) == req.cmd_code
+            ):
+                candidates.append(idx)
+            elif step.action == ActionType.SEND_RESPONSE and step_type in (answer_name, req_cmd_name):
+                # a standalone response step with no receive step before it
+                prev = scenario[idx - 1] if idx else None
+                if not (prev and prev.protocol == ProtocolType.DIAMETER
+                        and prev.action == ActionType.RECEIVE_REQUEST):
+                    candidates.append(idx)
+        if not candidates:
+            return None
+        fresh = [i for i in candidates if i not in self._consumed_steps]
+        idx = fresh[0] if fresh else candidates[-1]
+        step = scenario[idx]
+        if fresh:
+            self._consumed_steps.add(idx)
             if step.action == ActionType.RECEIVE_REQUEST:
-                step_type = step.type.upper()
-                if step_type == req_cmd_name or (step_type in COMMAND_CODES and COMMAND_CODES[step_type] == req.cmd_code):
-                    # Check assertions if specified
-                    if step.assertions:
-                        for assertion in step.assertions:
-                            if isinstance(assertion, AVPAssignment):
-                                val = req.get_avp_value(assertion.avp)
-                                if val is not None and assertion.expected is not None:
-                                    if str(val) != str(assertion.expected):
-                                        err = f"AVP {assertion.avp} expected {assertion.expected}, got {val}"
-                                        self.assertion_errors.append(err)
-                                elif val is None and assertion.expected is not None:
-                                    # AVP missing
-                                    err = f"AVP {assertion.avp} missing in request, expected {assertion.expected}"
-                                    self.assertion_errors.append(err)
-
-                    # Look ahead for immediate corresponding send response step
-                    if idx + 1 < len(scenario):
-                        next_step = scenario[idx + 1]
-                        if next_step.protocol == ProtocolType.DIAMETER and next_step.action == ActionType.SEND_RESPONSE:
-                            return next_step.avps or {"Result-Code": 2001}
-
-            elif step.action == ActionType.SEND_RESPONSE:
-                step_type = step.type.upper()
-                if step_type == req_cmd_name.replace("R", "A") or step_type == req_cmd_name:
-                    return step.avps or {"Result-Code": 2001}
-
-        return None
+                self.assertion_errors.extend(check_avp_assertions(req, step.assertions))
+        if step.action == ActionType.SEND_RESPONSE:
+            return step.avps or {"Result-Code": 2001}
+        nxt = scenario[idx + 1] if idx + 1 < len(scenario) else None
+        if nxt and nxt.protocol == ProtocolType.DIAMETER and nxt.action == ActionType.SEND_RESPONSE:
+            return nxt.avps or {"Result-Code": 2001}
+        return {"Result-Code": 2001}
 
     async def send_request(
-        self, command: str, avps: Optional[Dict[str, Any]] = None, app_id: int = 16777217
+        self, command: str, avps: Optional[Dict[str, Any]] = None, app_id: Optional[int] = None
     ) -> bool:
         """Proactively sends a request to the connected peer (e.g. an Sh PNR
         push) -- the inverse of this server's normal request/response role.
-        Returns False if no peer is connected yet."""
+        Returns False if no peer is connected yet.
+
+        Adds the AVPs every application request needs (RFC 6733 / TS 29.329):
+        Session-Id first, Auth-Session-State, the application id AVP, and a
+        Destination-Realm taken from the peer's CER when the scenario gives none.
+        A flat Public-Identity is wrapped in User-Identity, as TS 29.329 requires."""
         if not self._writer:
             return False
         code = COMMAND_CODES.get(command.upper())
         if code is None:
             raise ValueError(f"unknown Diameter command {command!r}")
+        if app_id is None:
+            app_id = COMMAND_APPLICATION.get(code, 0)
+        avps = dict(avps or {})
         hbh = self._next_hbh
         self._next_hbh += 1
         msg = DiameterMessage(flags=0x80, cmd_code=code, app_id=app_id, hbh=hbh, ete=hbh)
+        msg.add_avp("Session-Id", avps.pop("Session-Id", f"{self.origin_host};{int(time.time())};{hbh}"))
+        if app_id:
+            if app_id in (APPLICATION_IDS["RO"], APPLICATION_IDS["RF"]):
+                msg.add_avp("Auth-Application-Id", app_id)
+            else:
+                vsai = (DiameterAVP.create("Vendor-Id", VENDOR_3GPP).serialize()
+                        + DiameterAVP.create("Auth-Application-Id", app_id).serialize())
+                msg.add_avp("Vendor-Specific-Application-Id", vsai)
+            msg.add_avp("Auth-Session-State", avps.pop("Auth-Session-State", 1))  # NO_STATE_MAINTAINED
         msg.add_avp("Origin-Host", self.origin_host)
         msg.add_avp("Origin-Realm", self.origin_realm)
-        for name, value in (avps or {}).items():
+        if "Destination-Realm" not in avps:
+            peer_realm = next((m.get_avp_value("Origin-Realm") for m in self.received_messages
+                               if m.cmd_code == 257 and m.is_request), None)
+            if peer_realm:
+                msg.add_avp("Destination-Realm", peer_realm)
+        if app_id == APPLICATION_IDS["SH"] and "Public-Identity" in avps and "User-Identity" not in avps:
+            avps["User-Identity"] = DiameterAVP.create("Public-Identity", avps.pop("Public-Identity")).serialize()
+        for name, value in avps.items():
             msg.add_avp(name, value)
         self._writer.write(msg.serialize())
         await self._writer.drain()

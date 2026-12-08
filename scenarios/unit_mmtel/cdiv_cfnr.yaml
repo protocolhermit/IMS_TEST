@@ -1,0 +1,129 @@
+test_case:
+  id: "TC_UNIT_MMTEL_CFNR_001"
+  title: "MMTel AS Unit Test - Communication Diversion on No Reply (CDIV / CFNR)"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 24.604 / TS 29.328"
+  timeout_seconds: 20
+
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "MMTEL_AS"
+  host: "127.0.0.1"
+  sip_port: 5080
+
+topology:
+  emulated_nodes:
+    - name: "S_CSCF_STUB"
+      type: "SIP_PROXY"
+      ip: "127.0.0.1"
+      port: 5060
+
+    - name: "HSS_SH_STUB"
+      type: "DIAMETER_SERVER"
+      interface: "Sh"
+      # Must match the sandbox's ConnectPeer name (fs_sandbox/freeDiameter.conf)
+      # or freeDiameter accepts the base CER/CEA handshake but never routes
+      # application traffic to this peer (silent local 3002 on every request).
+      identity: "hss.mmtel.test"
+      ip: "127.0.0.1"
+      port: 3868
+
+scenario:
+  # Terminating call to +911140445006. This scenario keeps the sandbox's
+  # default egress (the "scscf" gateway -> FreeSWITCH's own "term" profile
+  # on 5090, context "callee"): CFNR needs two egress legs -- the original
+  # callee ringing unanswered, then a new INVITE to the forward target --
+  # and one SIPp UAS can't play both (each new Call-ID restarts the same
+  # script). That context already has both: "noanswer" rings
+  # +911140445006 for 30s, and "answer_all" answers any other +E.164.
+  - step: 1
+    actor: "S_CSCF_STUB"
+    action: "send request"
+    protocol: "SIP"
+    type: "INVITE"
+    destination: "sut"
+    headers:
+      From: "<sip:+15550040@ims.example.com>;tag=7777"
+      To: "<sip:+911140445006@ims.example.com>"
+      P-Asserted-Identity: "<sip:+15550040@ims.example.com>"
+    body:
+      sdp: |
+        v=0
+        o=caller 53655765 2353687637 IN IP4 [local_ip]
+        s=-
+        c=IN IP4 [local_ip]
+        t=0 0
+        m=audio 6000 RTP/AVP 0
+        a=rtpmap:0 PCMU/8000
+
+  - step: 2
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "100"
+
+  - step: 3
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "UDR"
+    assertions:
+      - avp: "Data-Reference"
+        expected: 0
+
+  # CFNR to +15550042 after 3s without an answer (TS 24.604 <no-answer>
+  # condition with the rule's own <no-reply-timer>).
+  - step: 4
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "UDA"
+    avps:
+      Result-Code: 2001
+      User-Data: "<simservs><call-source>csTest</call-source><communication-diversion active=\"true\"><rule id=\"cfnr\"><conditions><no-answer/></conditions><target>sip:+15550042@ims.example.com</target><no-reply-timer>3</no-reply-timer></rule></communication-diversion></simservs>"
+
+  - step: 5
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "CCR"
+
+  - step: 6
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "CCA"
+    avps:
+      Result-Code: 2001
+      CC-Time: 60
+
+  # The original callee ringing is relayed to the caller.
+  - step: 7
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "180"
+
+  # After the 3s no-reply timer, the forward target answers.
+  - step: 8
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "200"
+
+verifications:
+  - check: "sip_flow_complete"
+    expected_status: "SUCCESS"
+
+  # The original callee was tried first and left ringing...
+  - check: "log_contains"
+    pattern: 'MM_CALLEE got=\+911140445006 '
+
+  # ...then mod_mmtel diverted on no reply (History-Info cause 408)...
+  - check: "log_contains"
+    pattern: 'MM_DIVERT cause=408 -> \+15550042 \(diversion 1\)'
+
+  # ...and the forward target received the diverted INVITE, carrying
+  # History-Info for the original callee with cause=408.
+  - check: "log_contains"
+    pattern: 'MM_CALLEE got=\+15550042 hi=<sip:\+911140445006@[^>]*;cause=408>'

@@ -13,8 +13,9 @@ def generate_mermaid_flow(events: List[Dict[str, str]]) -> str:
         dst = ev.get("dst", "Unknown")
         msg = ev.get("msg", "")
         
-        # Determine arrow style: dashed for responses, solid for requests
-        if any(msg.startswith(code) for code in ["100", "180", "183", "200", "403", "480", "488", "500"]):
+        # Dashed for responses: any token that is a SIP status code, so both
+        # "200 OK" and the CLI's "SIP 200" forms are recognised.
+        if any(t.isdigit() and len(t) == 3 and t[0] in "123456" for t in msg.split()):
             arrow = "-->>"
         else:
             arrow = "->>"

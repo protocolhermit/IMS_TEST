@@ -10,7 +10,7 @@ test_case:
   timeout_seconds: 30
   sut:
     type: "SINGLE_COMPONENT"
-    component: "SUT"
+    component: "MMTEL_AS"
     host: "127.0.0.1"
     sip_port: 5060
   topology:
@@ -22,7 +22,7 @@ test_case:
       - name: "UE_BOB"
         type: "SIP_CLIENT"
         ip: "127.0.0.1"
-        port: 5080
+        port: 5090
   scenario:
     - step: 1
       actor: "UE_ALICE"

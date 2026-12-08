@@ -119,3 +119,13 @@ async def test_packet_capture_stop_timeout_kill(tmp_path: Path):
         await capture.stop()
         mock_proc.terminate.assert_called_once()
         mock_proc.kill.assert_called_once()
+
+
+def test_mermaid_marks_cli_style_responses_dashed():
+    from ims_test.telemetry.flow_diagram import generate_mermaid_flow
+    out = generate_mermaid_flow([
+        {"src": "A", "dst": "B", "msg": "SIP INVITE"},
+        {"src": "B", "dst": "A", "msg": "SIP 200"},
+        {"src": "B", "dst": "A", "msg": "DIAMETER CCR"},
+    ])
+    assert "A->>B: SIP INVITE" in out and "B-->>A: SIP 200" in out and "B->>A: DIAMETER CCR" in out

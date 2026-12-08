@@ -2,6 +2,7 @@
 import asyncio
 import json
 from pathlib import Path
+import re
 import shutil
 from typing import Any, Dict, List, Optional
 import typer
@@ -17,7 +18,7 @@ from ims_test.network.probe import probe_socket
 from ims_test.network.manager import NetworkManager
 from ims_test.compiler.sipp import compile_sipp_scenarios
 from ims_test.compiler.seagull import compile_seagull_scenario
-from ims_test.compiler.py_diameter import AsyncDiameterServer
+from ims_test.compiler.py_diameter import AsyncDiameterServer, check_avp_assertions
 from ims_test.compiler.http2_mock import AsyncHTTP2MockServer
 from ims_test.runtime.supervisor import ProcessSupervisor
 from ims_test.runtime.sut_adapters.module_sandbox import (
@@ -85,6 +86,8 @@ def generate(
     ),
 ):
     """Synthesize a new YAML test scenario from a prompt."""
+    # ponytail: no LLM provider is wired up yet -- say so instead of implying the prompt was used
+    typer.echo("note: offline template only; the prompt is not used yet (no LLM provider wired up)", err=True)
     yaml_content = synthesize_dsl_scenario(prompt)
     if output:
         output.write_text(yaml_content, encoding="utf-8")
@@ -95,9 +98,20 @@ def generate(
 
 @app.command()
 def rca(report_dir: Path = typer.Argument(..., help="Directory with test run artifacts")):
-    """Run 3GPP root-cause analysis on a failed test run directory."""
+    """Run 3GPP root-cause analysis on a test run directory (reads its summary.json)."""
+    summary_file = report_dir / "summary.json"
+    try:
+        summary = json.loads(summary_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        console.print(f"[bold red]No readable run summary at {summary_file}:[/bold red] {e}")
+        raise typer.Exit(code=1)
+    failures = summary.get("failures") or []
     diagnostic = run_rca_diagnostic(
-        {"status": "FAILED", "failed_assertion": "SIP Timeout", "sut_component": "SUT"},
+        {
+            "status": summary.get("status", "UNKNOWN"),
+            "failed_assertion": "; ".join(failures) if failures else "No failures recorded",
+            "sut_component": summary.get("sut_component") or "SUT",
+        },
         [],
     )
     console.print(diagnostic)
@@ -116,6 +130,51 @@ def probe(
     else:
         console.print(f"[bold red]✗ {host}:{port} is UNREACHABLE[/bold red]")
         raise typer.Exit(code=1)
+
+
+def _evaluate_verifications(
+    tc: TestCase,
+    compiled_sipp: Dict[str, Path],
+    sipp_results: Dict[str, Dict[str, Any]],
+    diameter_ok: bool,
+    sut_log: Optional[str] = None,
+) -> List[str]:
+    """Evaluates the scenario's `verifications:` block. An unknown check is a
+    failure, not a silent pass. `log_contains` regex-searches `sut_log` (this
+    run's slice of the SUT's own log); expected_status FAILURE asserts the
+    pattern does NOT appear."""
+    sip_ok = bool(compiled_sipp) and set(sipp_results) == set(compiled_sipp) and all(
+        r.get("returncode") == 0 for r in sipp_results.values()
+    )
+    outcome = {"sip_flow_complete": sip_ok, "diameter_flow_complete": diameter_ok}
+    known = sorted([*outcome, "log_contains"])
+    errors: List[str] = []
+    for v in tc.verifications:
+        if v.check == "log_contains":
+            if not v.pattern:
+                errors.append("Verification 'log_contains': missing pattern")
+                continue
+            if sut_log is None:
+                errors.append(f"Verification 'log_contains' {v.pattern!r}: no SUT log captured")
+                continue
+            try:
+                found = re.search(v.pattern, sut_log, re.MULTILINE) is not None
+            except re.error as e:
+                errors.append(f"Verification 'log_contains': bad pattern {v.pattern!r}: {e}")
+                continue
+            actual = "SUCCESS" if found else "FAILURE"
+            expected = (v.expected_status or "SUCCESS").upper()
+            if actual != expected:
+                errors.append(f"Verification 'log_contains' {v.pattern!r}: expected {expected}, got {actual}")
+            continue
+        if v.check not in outcome:
+            errors.append(f"Verification {v.check!r}: unsupported check (known: {known})")
+            continue
+        actual = "SUCCESS" if outcome[v.check] else "FAILURE"
+        expected = (v.expected_status or "SUCCESS").upper()
+        if actual != expected:
+            errors.append(f"Verification {v.check!r}: expected {expected}, got {actual}")
+    return errors
 
 
 async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, Any]:
@@ -145,68 +204,73 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, An
     capture = PacketCapture(output_pcap=pcap_file, interface="lo")
     await capture.start()
 
-    console.print("[bold cyan]4. Starting background emulated peer servers...[/bold cyan]")
     servers = []          # flat list, used for generic stop()/assertion collection
     servers_by_node = {}  # node.name -> server instance, so results can be matched back to a specific actor
-    for node in tc.topology.emulated_nodes:
-        if node.type == ActorType.DIAMETER_SERVER:
-            # freeDiameter validates a ConnectPeer's advertised Origin-Host
-            # against the peer name configured for it (e.g. sandbox
-            # freeDiameter.conf's `ConnectPeer = "hss.mmtel.test" {...}`) --
-            # answering CER/CEA with the class default identity here silently
-            # fails that check and the SUT never routes application traffic
-            # to this peer, even though the base TCP/CER exchange "succeeds".
-            diameter_kwargs: Dict[str, Any] = {}
-            if node.identity:
-                diameter_kwargs["origin_host"] = node.identity
-                diameter_kwargs["origin_realm"] = (
-                    node.identity.split(".", 1)[1] if "." in node.identity else node.identity
-                )
-            d_srv = AsyncDiameterServer(host=node.ip, port=node.port, test_case=tc, **diameter_kwargs)
-            await d_srv.start()
-            servers.append(d_srv)
-            servers_by_node[node.name] = d_srv
-            console.print(f"   - Diameter server active on {node.ip}:{node.port}")
-        elif node.type == ActorType.HTTP2_SBA_SERVER:
-            h_srv = AsyncHTTP2MockServer(host=node.ip, port=node.port)
-            await h_srv.start()
-            servers.append(h_srv)
-            servers_by_node[node.name] = h_srv
-            console.print(f"   - HTTP/2 Mock server active on {node.ip}:{node.port}")
-
-    # The SUT is a real per-module FreeSWITCH sandbox (tests/fs_sandbox), not a
-    # simulated actor -- it must come up *after* any Diameter/HTTP2 peer stubs
-    # it dials out to at boot (e.g. mod_diameter's ConnectPeer), and it needs
-    # its own conf tree's seeding (certs, SQLite cfg/NA db) that only that
-    # module's start_fs.sh knows how to do. mod_mrf/mod_mgcf_mgw have no
-    # sandbox yet, so those scenarios fail loudly here rather than silently
-    # doing nothing.
-    console.print("[bold cyan]5. Starting the SUT sandbox...[/bold cyan]")
     sut_adapter: Optional[ModuleSandboxAdapter] = None
+    sut_log: Optional[str] = None
     component = tc.sut.component if tc.sut.type == SUTType.SINGLE_COMPONENT else None
-    if component and component in SANDBOXES:
-        sut_adapter = ModuleSandboxAdapter(component)
-        try:
-            await sut_adapter.start()
-            console.print(f"   - {component} sandbox up (ESL port {sut_adapter.spec.esl_port})")
-        except Exception as e:
-            failures.append(f"SUT sandbox failed to start: {e}")
-            console.print(f"   - [bold red]SUT sandbox failed to start: {e}[/bold red]")
-            sut_adapter = None
-    elif component:
-        msg = (
-            f"No tests/fs_sandbox exists yet for sut.component={component!r}; "
-            f"cannot execute against a real SUT (validate/dry-run only)."
-        )
-        failures.append(msg)
-        console.print(f"   - [bold yellow]{msg}[/bold yellow]")
-    else:
-        console.print("   - [dim]COMPOSITE_NODES / no sut.component: no module sandbox to launch.[/dim]")
-
-    console.print("[bold cyan]6. Executing scenario and supervising processes...[/bold cyan]")
     supervisor = ProcessSupervisor()
     sipp_results: Dict[str, Dict[str, Any]] = {}
+    diameter_ok = False
     try:
+        console.print("[bold cyan]4. Starting background emulated peer servers...[/bold cyan]")
+        for node in tc.topology.emulated_nodes:
+            if node.type == ActorType.DIAMETER_SERVER:
+                # freeDiameter validates a ConnectPeer's advertised Origin-Host
+                # against the peer name configured for it (e.g. sandbox
+                # freeDiameter.conf's `ConnectPeer = "hss.mmtel.test" {...}`) --
+                # answering CER/CEA with the class default identity here silently
+                # fails that check and the SUT never routes application traffic
+                # to this peer, even though the base TCP/CER exchange "succeeds".
+                diameter_kwargs: Dict[str, Any] = {}
+                if node.identity:
+                    diameter_kwargs["origin_host"] = node.identity
+                    diameter_kwargs["origin_realm"] = (
+                        node.identity.split(".", 1)[1] if "." in node.identity else node.identity
+                    )
+                d_srv = AsyncDiameterServer(host=node.ip, port=node.port, test_case=tc, actor=node.name, **diameter_kwargs)
+                await d_srv.start()
+                servers.append(d_srv)
+                servers_by_node[node.name] = d_srv
+                console.print(f"   - Diameter server active on {node.ip}:{node.port}")
+            elif node.type == ActorType.HTTP2_SBA_SERVER:
+                h_srv = AsyncHTTP2MockServer(host=node.ip, port=node.port)
+                await h_srv.start()
+                servers.append(h_srv)
+                servers_by_node[node.name] = h_srv
+                console.print(f"   - HTTP/2 Mock server active on {node.ip}:{node.port}")
+
+        # The SUT is a real per-module FreeSWITCH sandbox (tests/fs_sandbox), not a
+        # simulated actor -- it must come up *after* any Diameter/HTTP2 peer stubs
+        # it dials out to at boot (e.g. mod_diameter's ConnectPeer), and it needs
+        # its own conf tree's seeding (certs, SQLite cfg/NA db) that only that
+        # module's start_fs.sh knows how to do. mod_mrf/mod_mgcf_mgw have no
+        # sandbox yet, so those scenarios fail loudly here rather than silently
+        # doing nothing.
+        console.print("[bold cyan]5. Starting the SUT sandbox...[/bold cyan]")
+        if component and component in SANDBOXES:
+            sut_adapter = ModuleSandboxAdapter(
+                component, log_dir=report_dir, env=tc.sut.env, redis_port=tc.sut.redis_port,
+            )
+            try:
+                await sut_adapter.start()
+                console.print(f"   - {component} sandbox up (ESL port {sut_adapter.spec.esl_port})")
+                failures.extend(await sut_adapter.run_setup_api(tc.sut.setup_api))
+            except Exception as e:
+                failures.append(f"SUT sandbox failed to start: {e}")
+                console.print(f"   - [bold red]SUT sandbox failed to start: {e}[/bold red]")
+                sut_adapter = None
+        elif component:
+            msg = (
+                f"No tests/fs_sandbox exists yet for sut.component={component!r}; "
+                f"cannot execute against a real SUT (validate/dry-run only)."
+            )
+            failures.append(msg)
+            console.print(f"   - [bold yellow]{msg}[/bold yellow]")
+        else:
+            console.print("   - [dim]COMPOSITE_NODES / no sut.component: no module sandbox to launch.[/dim]")
+
+        console.print("[bold cyan]6. Executing scenario and supervising processes...[/bold cyan]")
         # Any SUT that dials out to a Diameter peer stub at boot (mod_diameter
         # itself, but also mod_mmtel -- mmtel_inbound does its own Sh/Ro Diameter
         # dips) needs that CER/CEA handshake to finish before it's told to do
@@ -305,52 +369,54 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, An
         for step in tc.scenario:
             if step.protocol == ProtocolType.SIP and step.actor not in first_sip_action:
                 first_sip_action[step.actor] = step.action
-        if sipp_bin and compiled_sipp:
-            if dest_port is None:
-                console.print(
-                    "   - [dim]sut has no SIP port configured (e.g. DIAMETER_AS); skipping SIP actor launch.[/dim]"
+        if compiled_sipp and not sipp_bin:
+            failures.append(
+                f"sipp not found on PATH; SIP actors {sorted(compiled_sipp)} were never run"
+            )
+        elif compiled_sipp:
+            # UAS actors (the SUT dials them) have to be listening before
+            # any client actor dials the SUT, or the SUT's own outbound
+            # call races an actor that isn't bound yet -- sort UAS first
+            # regardless of compiled_sipp's iteration order (it comes
+            # from a set, so is not itself deterministic).
+            ordered_actors = sorted(
+                compiled_sipp.items(),
+                key=lambda kv: 0 if first_sip_action.get(kv[0]) in (
+                    ActionType.RECEIVE_REQUEST, ActionType.RECEIVE_RESPONSE,
+                ) else 1,
+            )
+            for actor, xml_path in ordered_actors:
+                is_uas = first_sip_action.get(actor) in (
+                    ActionType.RECEIVE_REQUEST,
+                    ActionType.RECEIVE_RESPONSE,
                 )
-            else:
-                # UAS actors (the SUT dials them) have to be listening before
-                # any client actor dials the SUT, or the SUT's own outbound
-                # call races an actor that isn't bound yet -- sort UAS first
-                # regardless of compiled_sipp's iteration order (it comes
-                # from a set, so is not itself deterministic).
-                ordered_actors = sorted(
-                    compiled_sipp.items(),
-                    key=lambda kv: 0 if first_sip_action.get(kv[0]) in (
-                        ActionType.RECEIVE_REQUEST, ActionType.RECEIVE_RESPONSE,
-                    ) else 1,
-                )
-                for actor, xml_path in ordered_actors:
-                    is_uas = first_sip_action.get(actor) in (
-                        ActionType.RECEIVE_REQUEST,
-                        ActionType.RECEIVE_RESPONSE,
-                    )
-                    if is_uas:
-                        node = node_by_name.get(actor)
-                        listen_port = node.port if node else local_ports.get(actor, 0)
-                        cmd = [
-                            sipp_bin, "-sf", str(xml_path),
-                            "-i", node.ip if node else "127.0.0.1",
-                            "-p", str(listen_port), "-m", "1", "-timeout", f"{tc.timeout_seconds}s",
-                            "-timeout_error", "-nostdin", "-trace_err",
-                            "-error_file", str(sipp_dir / f"{actor}_errors.log"),
-                        ]
-                        proc = await supervisor.spawn_daemon(actor, cmd)
-                        console.print(f"   - Spawned SIPp actor [bold]{actor}[/bold] (UAS) listening on {listen_port}")
-                        await asyncio.sleep(0.5)  # let it bind before a client actor dials the SUT
-                    else:
-                        lp = local_ports.get(actor, 0)
-                        cmd = [
-                            sipp_bin, "-sf", str(xml_path), f"{dest_host}:{dest_port}",
-                            "-p", str(lp), "-m", "1", "-timeout", f"{tc.timeout_seconds}s",
-                            "-timeout_error", "-nostdin", "-trace_err",
-                            "-error_file", str(sipp_dir / f"{actor}_errors.log"),
-                        ]
-                        proc = await supervisor.spawn_daemon(actor, cmd)
-                        console.print(f"   - Spawned SIPp actor [bold]{actor}[/bold] -p {lp} -> {dest_host}:{dest_port}")
-                    sipp_results[actor] = {"proc": proc}
+                if is_uas:
+                    node = node_by_name.get(actor)
+                    listen_port = node.port if node else local_ports.get(actor, 0)
+                    cmd = [
+                        sipp_bin, "-sf", str(xml_path),
+                        "-i", node.ip if node else "127.0.0.1",
+                        "-p", str(listen_port), "-m", "1", "-timeout", f"{tc.timeout_seconds}s",
+                        "-timeout_error", "-nostdin", "-trace_err",
+                        "-error_file", str(sipp_dir / f"{actor}_errors.log"),
+                    ]
+                    proc = await supervisor.spawn_daemon(actor, cmd, log_path=sipp_dir / f"{actor}.log")
+                    console.print(f"   - Spawned SIPp actor [bold]{actor}[/bold] (UAS) listening on {listen_port}")
+                    await asyncio.sleep(0.5)  # let it bind before a client actor dials the SUT
+                elif dest_port is None:
+                    failures.append(f"SIPp actor {actor}: sut has no SIP port to dial")
+                    continue
+                else:
+                    lp = local_ports.get(actor, 0)
+                    cmd = [
+                        sipp_bin, "-sf", str(xml_path), f"{dest_host}:{dest_port}",
+                        "-p", str(lp), "-m", "1", "-timeout", f"{tc.timeout_seconds}s",
+                        "-timeout_error", "-nostdin", "-trace_err",
+                        "-error_file", str(sipp_dir / f"{actor}_errors.log"),
+                    ]
+                    proc = await supervisor.spawn_daemon(actor, cmd, log_path=sipp_dir / f"{actor}.log")
+                    console.print(f"   - Spawned SIPp actor [bold]{actor}[/bold] -p {lp} -> {dest_host}:{dest_port}")
+                sipp_results[actor] = {"proc": proc}
 
         # Wait for every spawned SIPp actor to actually finish the call
         # (or hit -timeout_error), instead of a fixed sleep that tears
@@ -361,17 +427,24 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, An
                 await asyncio.wait_for(proc.wait(), timeout=tc.timeout_seconds + 5)
                 info["returncode"] = proc.returncode
                 if proc.returncode != 0:
-                    stderr = (await proc.stderr.read()).decode(errors="replace") if proc.stderr else ""
-                    failures.append(f"SIPp actor {actor} exited {proc.returncode}: {stderr[-500:]}")
+                    log_tail = (sipp_dir / f"{actor}.log").read_text(errors="replace")[-500:]
+                    failures.append(f"SIPp actor {actor} exited {proc.returncode}: {log_tail}")
             except asyncio.TimeoutError:
                 proc.kill()
                 info["returncode"] = None
                 failures.append(f"SIPp actor {actor} did not complete within {tc.timeout_seconds + 5}s")
     finally:
         console.print("[bold cyan]7. Tearing down SUT, peers, and capturing telemetry...[/bold cyan]")
-        await supervisor.terminate_all()
+        async def _teardown(label: str, coro) -> None:
+            try:
+                await coro
+            except Exception as e:  # keep tearing down; report, don't mask
+                failures.append(f"Teardown: {label} failed: {e!r}")
+
+        await _teardown("SIPp actors", supervisor.terminate_all())
         if sut_adapter:
-            await sut_adapter.stop()
+            await _teardown("SUT sandbox", sut_adapter.stop())
+            sut_log = sut_adapter.capture_run_log()
         diameter_actor_names: Dict[str, List[str]] = {
             name: [m.command_name for m in srv.received_messages]
             for name, srv in servers_by_node.items()
@@ -380,28 +453,54 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, An
         for name, names in diameter_actor_names.items():
             console.print(f"   - [dim]{name} received: {names}[/dim]")
         for srv in servers:
-            await srv.stop()
+            await _teardown(f"peer server {type(srv).__name__}", srv.stop())
             for err in getattr(srv, "assertion_errors", []):
                 failures.append(f"Diameter assertion: {err}")
 
-        # A stub that never receives the request a scenario step expects
-        # otherwise reports PASSED with an empty, silently-do-nothing run
-        # (no assertion fires because _match_scenario_response is never
-        # called at all when nothing arrives) -- verify every expected
-        # DIAMETER receive actually happened.
+        # A stub that never receives the request (or, for a request it
+        # pushed itself, the answer) a scenario step expects otherwise
+        # reports PASSED with an empty, silently-do-nothing run -- verify
+        # every expected DIAMETER receive actually happened. Answers never
+        # reach _match_scenario_response, so their assertions are checked here.
+        failures_before_diameter = len(failures)
+        seen_count: Dict[tuple, int] = {}
         for step in tc.scenario:
-            if (
-                step.protocol == ProtocolType.DIAMETER
-                and step.action == ActionType.RECEIVE_REQUEST
-                and step.actor in diameter_actor_names
-            ):
-                if step.type.upper() not in diameter_actor_names[step.actor]:
+            if step.protocol != ProtocolType.DIAMETER or step.actor not in diameter_actor_names:
+                continue
+            if step.action not in (ActionType.RECEIVE_REQUEST, ActionType.RECEIVE_RESPONSE):
+                continue
+            key = (step.actor, step.action, step.type.upper())
+            nth = seen_count[key] = seen_count.get(key, 0) + 1
+            want_request = step.action == ActionType.RECEIVE_REQUEST
+            matching = [
+                m for m in servers_by_node[step.actor].received_messages
+                if m.is_request == want_request and m.command_name == step.type.upper()
+            ]
+            if step.action == ActionType.RECEIVE_REQUEST:
+                # request assertions were already checked by the stub as it answered
+                if len(matching) < nth:
+                    failures.append(
+                        f"Step {step.step}: {step.actor} never received {step.type} #{nth} "
+                        f"(got: {diameter_actor_names[step.actor]})"
+                    )
+            else:
+                answer = matching[nth - 1] if len(matching) >= nth else None
+                if answer is None:
                     failures.append(
                         f"Step {step.step}: {step.actor} never received a {step.type} "
                         f"(got: {diameter_actor_names[step.actor]})"
                     )
-        await capture.stop()
+                else:
+                    failures.extend(
+                        f"Step {step.step}: {err}" for err in check_avp_assertions(answer, step.assertions)
+                    )
+        diameter_ok = bool(diameter_actor_names) and len(failures) == failures_before_diameter and not any(
+            getattr(srv, "assertion_errors", []) for srv in servers
+        )
+        await _teardown("packet capture", capture.stop())
         net_mgr.cleanup()
+
+    failures.extend(_evaluate_verifications(tc, compiled_sipp, sipp_results, diameter_ok, sut_log))
 
     # Generate telemetry & sequence call flow
     events = []
@@ -420,6 +519,7 @@ async def execute_scenario_async(tc: TestCase, report_dir: Path) -> Dict[str, An
         "test_id": tc.id,
         "title": tc.title,
         "scope": tc.scope.value if hasattr(tc.scope, "value") else str(tc.scope),
+        "sut_component": tc.sut.component,
         "status": "PASSED" if not failures else "FAILED",
         "failures": failures,
         "steps_executed": len(tc.scenario),

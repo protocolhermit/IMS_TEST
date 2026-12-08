@@ -10,6 +10,13 @@ sut:
   component: "MMTEL_AS"
   host: "127.0.0.1"
   sip_port: 5080
+  # Point mod_mmtel's egress gateway at SCSCF_EGRESS_STUB (5070) instead of
+  # the sandbox's own callee profile on 5090, so the outgoing INVITE can be
+  # asserted on. "scscf-stub" is an opt-in gateway in mod_mmtel's
+  # fs_sandbox/conf/freeswitch.xml; MM_CFG_OVERRIDE_SQL is start_fs.sh's
+  # cfg-DB override hook.
+  env:
+    MM_CFG_OVERRIDE_SQL: "UPDATE cfg_param SET value='scscf-stub' WHERE section='settings' AND name='scscf-gateway';"
 
 topology:
   emulated_nodes:
@@ -17,6 +24,12 @@ topology:
       type: "SIP_PROXY"
       ip: "127.0.0.1"
       port: 5060
+
+    # Plays the S-CSCF on the egress side: receives what mod_mmtel sends out.
+    - name: "SCSCF_EGRESS_STUB"
+      type: "SIP_PROXY"
+      ip: "127.0.0.1"
+      port: 5070
 
     - name: "HSS_SH_STUB"
       type: "DIAMETER_SERVER"
@@ -111,15 +124,49 @@ scenario:
       Result-Code: 2001
       CC-Time: 60
 
+  # The diverted INVITE targets the CFU destination from the UDA. Anchored
+  # to the start line: Request-Line checks search the whole message, and an
+  # unanchored .*15550002.* would also match To or History-Info.
   - step: 7
-    actor: "S_CSCF_STUB"
+    actor: "SCSCF_EGRESS_STUB"
     action: "receive request"
     protocol: "SIP"
     type: "INVITE"
     assertions:
       - header: "Request-Line"
-        matches: ".*15550002.*"
+        matches: "^INVITE sip:\\+?15550002@"
+      - header: "History-Info"
+        matches: ".*15550001@[^>]*;cause=302>.*"
+
+  - step: 8
+    actor: "SCSCF_EGRESS_STUB"
+    action: "send response"
+    protocol: "SIP"
+    type: "200"
+    body:
+      sdp: |
+        v=0
+        o=callee 53655766 2353687638 IN IP4 [local_ip]
+        s=-
+        c=IN IP4 [local_ip]
+        t=0 0
+        m=audio 6002 RTP/AVP 0
+        a=rtpmap:0 PCMU/8000
+
+  - step: 9
+    actor: "SCSCF_EGRESS_STUB"
+    action: "receive request"
+    protocol: "SIP"
+    type: "ACK"
+
+  # The egress answer is relayed back to the caller.
+  - step: 10
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "200"
 
 verifications:
   - check: "sip_flow_complete"
     expected_status: "SUCCESS"
+

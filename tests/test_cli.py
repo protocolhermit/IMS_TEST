@@ -3,6 +3,7 @@ from unittest.mock import patch, AsyncMock
 import pytest
 from typer.testing import CliRunner
 from ims_test.cli import app
+from ims_test.dsl.models import VerificationCheck
 
 runner = CliRunner()
 
@@ -99,12 +100,24 @@ def test_cli_generate_output_file(tmp_path: Path):
 
 
 def test_cli_rca(tmp_path: Path):
+    import json
     report_dir = tmp_path / "reports"
     report_dir.mkdir()
+    (report_dir / "summary.json").write_text(json.dumps({
+        "status": "FAILED", "sut_component": "MMTEL_AS",
+        "failures": ["SIPp actor UE_A exited 1: 488 Not Acceptable Here"],
+    }))
     result = runner.invoke(app, ["rca", str(report_dir)])
     assert result.exit_code == 0
     assert "Root-Cause Analysis" in result.stdout
-    assert "Target SUT" in result.stdout
+    assert "MMTEL_AS" in result.stdout
+    assert "488" in result.stdout and "SDP" in result.stdout  # diagnosis driven by the real failure
+
+
+def test_cli_rca_without_summary_fails(tmp_path: Path):
+    result = runner.invoke(app, ["rca", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "No readable run summary" in result.stdout
 
 
 def test_cli_probe_success():
@@ -203,3 +216,48 @@ def test_cli_run_full_execution(tmp_path: Path):
     assert (report_dir / "sipp" / "UE_A.xml").is_file()
     assert (report_dir / "seagull" / "seagull_TC_CLI_RUN_001.xml").is_file()
 
+
+
+def test_cli_run_fails_when_sipp_missing(tmp_path: Path):
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text(FULL_SCENARIO_YAML, encoding="utf-8")
+    with patch("ims_test.cli.shutil.which", return_value=None):
+        result = runner.invoke(app, ["run", str(scenario), "-r", str(tmp_path / "out")])
+    assert result.exit_code == 1
+    assert "sipp not found on PATH" in result.stdout
+
+
+def test_evaluate_verifications():
+    from ims_test.cli import _evaluate_verifications
+    from ims_test.dsl.loader import load_yaml_scenario
+    tc = load_yaml_scenario(FULL_SCENARIO_YAML)
+    tc.verifications = [
+        VerificationCheck(check="sip_flow_complete", expected_status="SUCCESS"),
+        VerificationCheck(check="diameter_flow_complete", expected_status="SUCCESS"),
+        VerificationCheck(check="mos_above", min_score=4.0),
+    ]
+    compiled = {"UE_A": Path("UE_A.xml")}
+    ok = _evaluate_verifications(tc, compiled, {"UE_A": {"returncode": 0}}, diameter_ok=True)
+    assert ok == ["Verification 'mos_above': unsupported check (known: ['diameter_flow_complete', 'log_contains', 'sip_flow_complete'])"]
+    bad = _evaluate_verifications(tc, compiled, {"UE_A": {"returncode": 1}}, diameter_ok=False)
+    assert len(bad) == 3
+    never_ran = _evaluate_verifications(tc, compiled, {}, diameter_ok=True)
+    assert "sip_flow_complete" in never_ran[0]
+
+
+def test_evaluate_log_contains():
+    from ims_test.cli import _evaluate_verifications
+    from ims_test.dsl.loader import load_yaml_scenario
+    tc = load_yaml_scenario(FULL_SCENARIO_YAML)
+    tc.verifications = [
+        VerificationCheck(check="log_contains", pattern=r"verdict=433 anon=1"),
+        VerificationCheck(check="log_contains", pattern=r"MM_ROUTE_FAIL", expected_status="FAILURE"),
+    ]
+    log = "x MM_PIPE dir=term inbar=1 verdict=433 anon=1 cw=0\n"
+    assert _evaluate_verifications(tc, {}, {}, True, log) == []
+    bad = _evaluate_verifications(tc, {}, {}, True, log + "MM_ROUTE_FAIL cause=x\n")
+    assert bad == ["Verification 'log_contains' 'MM_ROUTE_FAIL': expected FAILURE, got SUCCESS"]
+    assert "no SUT log captured" in _evaluate_verifications(tc, {}, {}, True, None)[0]
+    tc.verifications = [VerificationCheck(check="log_contains"), VerificationCheck(check="log_contains", pattern="(")]
+    errs = _evaluate_verifications(tc, {}, {}, True, log)
+    assert "missing pattern" in errs[0] and "bad pattern" in errs[1]

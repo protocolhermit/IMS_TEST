@@ -370,3 +370,93 @@ async def test_diameter_server_out_of_bounds_length_handling():
     await server.stop()
 
 
+
+
+@pytest.mark.asyncio
+async def test_send_request_pnr_is_conformant():
+    from ims_test.compiler.py_diameter import DiameterAVP
+    server = AsyncDiameterServer("127.0.0.1", 13879, origin_host="hss.mmtel.test", origin_realm="mmtel.test")
+    await server.start()
+    reader, writer = await asyncio.open_connection("127.0.0.1", 13879)
+    cer = DiameterMessage(flags=0x80, cmd_code=257, app_id=0)
+    cer.add_avp("Origin-Host", "as.ims.test").add_avp("Origin-Realm", "ims.test")
+    writer.write(cer.serialize())
+    await writer.drain()
+    DiameterMessage.parse(await asyncio.wait_for(reader.read(4096), timeout=2.0))  # CEA
+
+    assert await server.send_request("PNR", {"Public-Identity": "sip:alice@ims.test", "User-Data": "<x/>"})
+    pnr = DiameterMessage.parse(await asyncio.wait_for(reader.read(4096), timeout=2.0))
+    assert pnr.is_request and pnr.cmd_code == 309 and pnr.app_id == 16777217
+    assert pnr.avps[0].code == 263  # Session-Id first (RFC 6733 8.8)
+    assert pnr.get_avp_value("Auth-Session-State") == 1
+    assert pnr.get_avp("Vendor-Specific-Application-Id") is not None
+    assert pnr.get_avp_value("Destination-Realm") == "ims.test"  # learned from the CER
+    assert pnr.get_avp("Public-Identity") is None  # wrapped, not top-level
+    inner = DiameterAVP.parse_multiple(pnr.get_avp("User-Identity").data)
+    assert inner[0].get_value() == "sip:alice@ims.test"
+
+    # the PNA we get back is recorded as an answer (not auto-answered)
+    pna = DiameterMessage(flags=0, cmd_code=309, app_id=16777217, hbh=pnr.hbh, ete=pnr.ete)
+    pna.add_avp("Result-Code", 5001)
+    writer.write(pna.serialize())
+    await writer.drain()
+    await asyncio.sleep(0.2)
+    assert [m.command_name for m in server.received_messages] == ["CER", "PNA"]
+    writer.close()
+    await server.stop()
+
+
+def test_check_avp_assertions_expected_matches_missing():
+    from ims_test.compiler.py_diameter import check_avp_assertions
+    from ims_test.dsl.models import AVPAssignment
+    msg = DiameterMessage(flags=0, cmd_code=309).add_avp("Result-Code", 5001).add_avp("Session-Id", "s;1")
+    errs = check_avp_assertions(msg, [
+        AVPAssignment(avp="Result-Code", expected=2001),
+        AVPAssignment(avp="Session-Id", matches=r"^s;\d+$"),
+        AVPAssignment(avp="Origin-Host", matches=".*"),
+    ])
+    assert len(errs) == 2 and "expected 2001" in errs[0] and "Origin-Host missing" in errs[1]
+
+
+def test_typed_decode_and_unknown_avp():
+    assert DiameterAVP.create("User-Name", "test").get_value() == "test"  # 4-byte string stays a string
+    assert DiameterAVP.create("Result-Code", 2001).get_value() == 2001
+    with pytest.raises(ValueError, match="unknown Diameter AVP"):
+        DiameterAVP.create("No-Such-AVP", 1)
+
+
+def test_repeated_requests_consume_steps_in_order_and_session_id_first():
+    tc = load_yaml_scenario("""
+test_case:
+  id: T
+  title: t
+  scope: UNIT
+  sut: {type: SINGLE_COMPONENT, component: MMTEL_AS}
+  topology:
+    emulated_nodes:
+      - {name: OCS, type: DIAMETER_SERVER, ip: 127.0.0.1, port: 1}
+      - {name: HSS, type: DIAMETER_SERVER, ip: 127.0.0.1, port: 2}
+  scenario:
+    - {step: 1, actor: OCS, action: receive request, protocol: DIAMETER, type: CCR,
+       assertions: [{avp: CC-Request-Type, expected: 1}]}
+    - {step: 2, actor: OCS, action: send response, protocol: DIAMETER, type: CCA, avps: {Result-Code: 2001}}
+    - {step: 3, actor: OCS, action: receive request, protocol: DIAMETER, type: CCR,
+       assertions: [{avp: CC-Request-Type, expected: 3}]}
+    - {step: 4, actor: OCS, action: send response, protocol: DIAMETER, type: CCA, avps: {Result-Code: 4012}}
+    - {step: 5, actor: HSS, action: receive request, protocol: DIAMETER, type: CCR,
+       assertions: [{avp: CC-Request-Type, expected: 99}]}
+""")
+    srv = AsyncDiameterServer("127.0.0.1", 1, tc, actor="OCS")
+
+    def ccr(kind):
+        return DiameterMessage(flags=0x80, cmd_code=272, app_id=4).add_avp("Session-Id", "s;1") \
+            .add_avp("CC-Request-Type", kind).add_avp("CC-Request-Number", 0)
+
+    first = srv._create_response(ccr(1))
+    second = srv._create_response(ccr(3))
+    assert first.get_avp_value("Result-Code") == 2001
+    assert second.get_avp_value("Result-Code") == 4012
+    assert first.avps[0].code == 263  # Session-Id leads the answer
+    assert srv.assertion_errors == []  # HSS's step 5 is not this stub's
+    srv._create_response(ccr(3))  # extra request reuses the last step, no re-assert
+    assert srv.assertion_errors == []
