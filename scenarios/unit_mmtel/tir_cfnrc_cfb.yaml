@@ -1,0 +1,153 @@
+test_case:
+  id: "TC_UNIT_MMTEL_TIR_008"
+  title: "MMTel AS Unit Test - TIR after CFNRc-to-busy double diversion"
+  scope: "UNIT"
+  standard_ref: "3GPP TS 24.608 / TS 24.604 / RFC 3325 / TS 29.328"
+  timeout_seconds: 15
+
+sut:
+  type: "SINGLE_COMPONENT"
+  component: "MMTEL_AS"
+  host: "127.0.0.1"
+  sip_port: 5080
+  # mod_mmtel decides "not reachable" from its registration store (Redis,
+  # port 6390 in the sandbox): a record whose contacts have all expired.
+  # No record, or no Redis, means "unknown", and the call routes normally.
+  redis_port: 6390
+  # Register, then deregister, the served user: the record exists with zero
+  # live contacts -> unreachable (same setup as mod_mmtel's own
+  # run_integration.sh scenario_cfnrc).
+  setup_api:
+    - "mmtel register sip:+15550190@ims.example.com contact=sip:ue@10.0.0.9 expires=3600"
+    - "mmtel register sip:+15550190@ims.example.com contact=sip:ue@10.0.0.9 expires=0"
+
+topology:
+  emulated_nodes:
+    - name: "S_CSCF_STUB"
+      type: "SIP_PROXY"
+      ip: "127.0.0.1"
+      port: 5060
+
+    - name: "HSS_SH_STUB"
+      type: "DIAMETER_SERVER"
+      interface: "Sh"
+      # Must match the sandbox's ConnectPeer name (fs_sandbox/freeDiameter.conf)
+      # or freeDiameter accepts the base CER/CEA handshake but never routes
+      # application traffic to this peer (silent local 3002 on every request).
+      identity: "hss.mmtel.test"
+      ip: "127.0.0.1"
+      port: 3868
+
+scenario:
+  # Terminating call to the unreachable TIR subscriber +15550190, diverted
+  # twice: CFNRc sends it to +911140445003, which the sandbox's "callee"
+  # context answers 486 Busy Here; the served user's CFB rule then diverts
+  # it again, to +15550192 ("answer_all"). Default egress (FreeSWITCH's own
+  # "term" profile on 5090), since one SIPp UAS can't play two egress legs.
+  - step: 1
+    actor: "S_CSCF_STUB"
+    action: "send request"
+    protocol: "SIP"
+    type: "INVITE"
+    destination: "sut"
+    headers:
+      From: "<sip:+15550191@ims.example.com>;tag=9999"
+      To: "<sip:+15550190@ims.example.com>"
+      P-Asserted-Identity: "<sip:+15550191@ims.example.com>"
+    body:
+      sdp: |
+        v=0
+        o=caller 53655765 2353687637 IN IP4 [local_ip]
+        s=-
+        c=IN IP4 [local_ip]
+        t=0 0
+        m=audio 6000 RTP/AVP 0
+        a=rtpmap:0 PCMU/8000
+
+  - step: 2
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "100"
+
+  - step: 3
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "UDR"
+    assertions:
+      - avp: "Data-Reference"
+        expected: 0
+
+  # TIR only acts on a call mod_mmtel anchors; <srvcc active> is one anchor
+  # trigger.
+  # CFNRc to +911140445003, then CFB to +15550192 (TS 24.604).
+  - step: 4
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "UDA"
+    avps:
+      Result-Code: 2001
+      User-Data: "<simservs><call-source>csTest</call-source><srvcc active=\"true\"/><communication-diversion active=\"true\"><rule id=\"cfnrc\"><conditions><not-reachable/></conditions><target>sip:+911140445003@ims.example.com</target></rule><rule id=\"cfb\"><conditions><busy/></conditions><target>sip:+15550192@ims.example.com</target></rule></communication-diversion><terminating-identity-presentation-restriction active=\"true\"><default-behaviour>presentation-restricted</default-behaviour></terminating-identity-presentation-restriction></simservs>"
+
+  - step: 5
+    actor: "HSS_SH_STUB"
+    action: "receive request"
+    protocol: "DIAMETER"
+    type: "CCR"
+
+  - step: 6
+    actor: "HSS_SH_STUB"
+    action: "send response"
+    protocol: "DIAMETER"
+    type: "CCA"
+    avps:
+      Result-Code: 2001
+      CC-Time: 60
+
+  - step: 7
+    actor: "S_CSCF_STUB"
+    action: "receive response"
+    protocol: "SIP"
+    type: "200"
+    # TIR (TS 24.608, RFC 3325): the connected party is the final forward
+    # target, asserted for real and marked Privacy: id -- not the served
+    # user (+15550190) nor the busy CFNRc target (+911140445003). Exactly one PAI value, no Remote-Party-ID.
+    assertions:
+      - header: "Privacy"
+        matches: "^:\\s*id\\s*$"
+      - header: "P-Asserted-Identity"
+        exists: true
+      - header: "P-Asserted-Identity"
+        matches: "^:\\s*<sip:\\+15550192@[^>,]*>\\s*$"
+      - header: "Remote-Party-ID"
+        exists: false
+
+verifications:
+  - check: "sip_flow_complete"
+    expected_status: "SUCCESS"
+
+  - check: "log_contains"
+    pattern: 'MM_TIR active=1 privacy=id'
+
+  # Unlike CFB/CFNR, the unreachable callee is never even tried...
+  - check: "log_contains"
+    pattern: 'MM_CALLEE got=\+15550190 '
+    expected_status: "FAILURE"
+
+  # ...mod_mmtel diverts up front (History-Info cause 404)...
+  - check: "log_contains"
+    pattern: 'MM_DIVERT cause=404 -> \+911140445003 \(diversion 1\)'
+
+  # ...the CFNRc target was tried and was busy...
+  - check: "log_contains"
+    pattern: 'MM_CALLEE got=\+911140445003 '
+
+  # ...so the served user's CFB diverted again (cause 486)...
+  - check: "log_contains"
+    pattern: 'MM_DIVERT cause=486 -> \+15550192 \(diversion 2\)'
+
+  # ...and the final target's INVITE carries both History-Info entries.
+  - check: "log_contains"
+    pattern: 'MM_CALLEE got=\+15550192 hi=<sip:\+15550190@[^>]*;cause=404>.*<sip:\+911140445003@[^>]*;cause=486>'
