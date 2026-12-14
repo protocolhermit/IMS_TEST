@@ -1,11 +1,15 @@
-.venv/
+# Python build & cache artifacts
 __pycache__/
 *.py[cod]
-*$py.class
-.pytest_cache/
-.coverage
-htmlcov/
+*.egg-info/
 dist/
 build/
-*.egg-info/
+.pytest_cache/
+.venv/
+
+# Generated test execution artifacts
 reports/
+
+# Local planning / tool state
+IMPLEMENTATION_PLAN.md
+.superpowers/
