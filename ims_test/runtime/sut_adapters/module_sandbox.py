@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """Adapter that launches a mod_IMS module's own tests/fs_sandbox/start_fs.sh.
 
 Each module (mod_mmtel, mod_atcf, mod_diameter) ships a mature, proven
@@ -19,6 +35,8 @@ from pathlib import Path
 from typing import Dict, Optional
 import asyncio
 import os
+import re
+import shutil
 import signal
 import tempfile
 
@@ -61,6 +79,50 @@ class UnknownSandboxError(Exception):
     """Raised when a scenario names a sut.component with no known sandbox."""
 
 
+# Security guardrails against untrusted/AI-generated YAML scenarios injecting
+# loader/shell hooks via sut.env or shell escapes via FreeSWITCH setup_api.
+_BLOCKED_ENV_EXACT = frozenset({
+    "PATH", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "IFS",
+    "PYTHONPATH", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT",
+})
+_BLOCKED_ENV_PREFIXES = ("LD_", "DYLD_")
+_BLOCKED_API_HEADS = frozenset({
+    "system", "bg_system", "eval", "lua", "luarun", "python", "pyrun", "perl", "jsrun",
+})
+_BLOCKED_API_INLINE_RE = re.compile(r"\$\{\s*(?:bg_)?system\b", re.IGNORECASE)
+
+
+def _validate_extra_env(env: Dict[str, str]) -> None:
+    for key in env:
+        upper = key.upper()
+        if upper in _BLOCKED_ENV_EXACT or upper.startswith(_BLOCKED_ENV_PREFIXES):
+            raise ValueError(f"Disallowed sut.env key {key!r} (loader/shell injection risk)")
+
+
+def _validate_setup_api_command(cmd: str) -> None:
+    stripped = cmd.strip()
+    head = stripped.split(None, 1)[0].lower() if stripped else ""
+    if head in _BLOCKED_API_HEADS or _BLOCKED_API_INLINE_RE.search(stripped):
+        raise ValueError(f"Disallowed setup_api command {cmd!r} (shell/script execution blocked)")
+
+
+def _find_fs_cli() -> str:
+    return shutil.which("fs_cli") or "/usr/local/freeswitch/bin/fs_cli"
+
+
+def _resolve_repo_root(module_dir: str, explicit: Optional[Path]) -> Path:
+    if explicit is not None:
+        return explicit
+    env_root = os.environ.get("IMS_TEST_REPO_ROOT")
+    if env_root:
+        return Path(env_root)
+    package_parent = Path(__file__).resolve().parents[4]
+    for candidate in (package_parent, Path.cwd(), Path.cwd().parent):
+        if (candidate / module_dir).is_dir():
+            return candidate
+    return package_parent
+
+
 class ModuleSandboxAdapter(BaseSUTAdapter):
     def __init__(self, component: str, repo_root: Optional[Path] = None, log_dir: Optional[Path] = None,
                  env: Optional[Dict[str, str]] = None, redis_port: Optional[int] = None):
@@ -74,10 +136,11 @@ class ModuleSandboxAdapter(BaseSUTAdapter):
         self.component = component
         self.spec = spec
         self.extra_env: Dict[str, str] = dict(env or {})
+        _validate_extra_env(self.extra_env)
         self.redis_port = redis_port
         self.redis_proc: Optional[asyncio.subprocess.Process] = None
         # IMS_TEST lives as a sibling of the module directories under mod_IMS/.
-        self.repo_root = repo_root or Path(__file__).resolve().parents[4]
+        self.repo_root = _resolve_repo_root(spec.module_dir, repo_root)
         self.module_root = self.repo_root / spec.module_dir
         self.start_script = self.module_root / "tests" / "fs_sandbox" / "start_fs.sh"
         self.proc: Optional[asyncio.subprocess.Process] = None
@@ -158,6 +221,17 @@ class ModuleSandboxAdapter(BaseSUTAdapter):
         for _ in range(60):
             if await probe_socket("127.0.0.1", self.spec.esl_port, timeout=0.5):
                 break
+            if self.proc.returncode is not None and self.proc.returncode != 0:
+                log_tail = (
+                    self.stdout_log_path.read_text(errors="replace")[-500:].strip()
+                    if self.stdout_log_path.is_file()
+                    else ""
+                )
+                rc = self.proc.returncode
+                await self.stop()
+                raise RuntimeError(
+                    f"{self.component} sandbox launcher exited {rc}: {log_tail}"
+                )
             await asyncio.sleep(0.5)
         else:
             await self.stop()  # don't leave a half-started daemon holding ports
@@ -199,64 +273,97 @@ class ModuleSandboxAdapter(BaseSUTAdapter):
         await self._stop_redis()
         raise TimeoutError(f"redis-server did not open port {self.redis_port}")
 
-    async def _stop_redis(self):
-        if self.redis_proc and self.redis_proc.returncode is None:
-            self.redis_proc.terminate()
-            await self.redis_proc.wait()
+    async def _stop_redis(self, timeout: float = 5.0):
+        proc = self.redis_proc
         self.redis_proc = None
+        if not proc or proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                return
+            await proc.wait()
 
     async def run_setup_api(self, commands) -> list:
         """Run each setup command via fs_cli; returns error strings."""
         errors = []
         for cmd in commands:
+            _validate_setup_api_command(cmd)
             out = await self.fs_cli(cmd)
             if out.lstrip().startswith("-ERR") or "-USAGE" in out:
                 errors.append(f"setup_api {cmd!r} failed: {out.strip()[:200]}")
         return errors
 
-    async def stop(self):
+    async def stop(self, fs_cli_timeout: float = 5.0, redis_timeout: float = 5.0):
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "/usr/local/freeswitch/bin/fs_cli",
-                "-H", "127.0.0.1", "-P", str(self.spec.esl_port),
-                "-p", self.spec.esl_password,
-                "-x", "shutdown",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await proc.wait()
-        except FileNotFoundError:
-            pass
-        if self.proc and self.proc.returncode is None:  # still seeding, never exec'd
-            self.proc.kill()
-            await self.proc.wait()
-        # Wait for the daemon itself; SIGKILL it if a graceful shutdown never
-        # arrived (e.g. ESL never came up, so fs_cli had nothing to talk to).
-        try:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    _find_fs_cli(),
+                    "-H", "127.0.0.1", "-P", str(self.spec.esl_port),
+                    "-p", self.spec.esl_password,
+                    "-x", "shutdown",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=fs_cli_timeout)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+            except FileNotFoundError:
+                pass
+            if self.proc and self.proc.returncode is None:  # still seeding, never exec'd
+                try:
+                    self.proc.kill()
+                except ProcessLookupError:
+                    pass
+                await self.proc.wait()
+            # Wait for the daemon itself; SIGKILL it if a graceful shutdown never
+            # arrived (e.g. ESL never came up, so fs_cli had nothing to talk to).
+            pid = None
             for _ in range(10):
                 pid = self._daemon_pid()
                 if pid is None:
                     return
                 await asyncio.sleep(0.5)
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         finally:
-            await self._stop_redis()
+            await self._stop_redis(timeout=redis_timeout)
 
     async def is_healthy(self) -> bool:
         return await probe_socket("127.0.0.1", self.spec.esl_port)
 
-    async def fs_cli(self, command: str) -> str:
+    async def fs_cli(self, command: str, timeout: float = 15.0) -> str:
         """Run a single fs_cli -x command against this sandbox; returns stdout."""
         proc = await asyncio.create_subprocess_exec(
-            "/usr/local/freeswitch/bin/fs_cli",
+            _find_fs_cli(),
             "-H", "127.0.0.1", "-P", str(self.spec.esl_port),
             "-p", self.spec.esl_password,
             "-x", command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await proc.communicate()
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise
         return out.decode(errors="replace")

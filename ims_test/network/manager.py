@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """Network Manager supporting IP Aliases, Netns, and Port Multiplexing."""
 import ipaddress
 import re
@@ -132,7 +148,12 @@ class NetworkManager:
             ip_owner[ip] = actor
             # ponytail: fixed /24 with the gateway on .254; make the prefix a
             # topology field if a scenario ever needs a different subnet shape.
-            gw = str(ipaddress.ip_network(f"{ip}/24", strict=False).network_address + 254)
+            net = ipaddress.ip_network(f"{ip}/24", strict=False)
+            if addr == net.network_address or addr == net.broadcast_address:
+                raise NetworkError(
+                    f"netns mode: {actor} uses {ip}, which is a /24 network or broadcast address"
+                )
+            gw = str(net.network_address + 254)
             if ip == gw:
                 raise NetworkError(f"netns mode: {actor} uses {ip}, which is reserved for the bridge gateway")
             gateway[actor] = gw
@@ -147,6 +168,8 @@ class NetworkManager:
         # replies out, over the bridge. Vanishes with the bridge.
         self._sysctl(f"net/ipv4/conf/{BRIDGE}/route_localnet", "1")
         self._nft(
+            f"table ip {NFT_TABLE}\n"
+            f"flush table ip {NFT_TABLE}\n"
             f"table ip {NFT_TABLE} {{\n"
             "  chain prerouting {\n"
             "    type nat hook prerouting priority -100; policy accept;\n"
@@ -156,8 +179,11 @@ class NetworkManager:
         )
         self._undo.append(lambda: self._nft(f"delete table ip {NFT_TABLE}\n"))
 
+        used_ns: set = set()
         for i, (actor, ip) in enumerate(actor_ip.items()):
-            ns = "ims-" + (re.sub(r"[^a-z0-9]+", "-", actor.lower()).strip("-") or str(i))
+            base_ns = "ims-" + (re.sub(r"[^a-z0-9]+", "-", actor.lower()).strip("-") or str(i))
+            ns = base_ns if base_ns not in used_ns else f"{base_ns}-{i}"
+            used_ns.add(ns)
             host_if, ns_if = f"imsv{i}", f"imsp{i}"  # veth names cap at 15 chars
             self._ip("netns", "add", ns)
             self._undo.append(lambda n=ns: self._ip("netns", "del", n))  # takes its veth pair with it

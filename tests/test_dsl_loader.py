@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 import pytest
 from pathlib import Path
 import tempfile
@@ -260,5 +276,41 @@ def test_load_yaml_non_dict_root_raises_error():
 def test_load_yaml_non_dict_test_case_field_raises_error():
     with pytest.raises(ValueError, match="Invalid YAML scenario: root must be a mapping/dict"):
         load_yaml_scenario("test_case: 'invalid_string_instead_of_dict'")
+
+
+def test_validate_rejects_undeclared_sut_prefixed_destination():
+    tc = load_yaml_scenario("""
+test_case:
+  id: "TC_BAD_SUT_DEST"
+  title: "Undeclared sut.* destination"
+  scope: "SUBSYSTEM"
+  sut:
+    type: "COMPOSITE_NODES"
+    components:
+      - name: "P_CSCF"
+        ip: "10.200.1.100"
+        port: 5060
+  topology:
+    emulated_nodes:
+      - name: "UE_A"
+        type: "SIP_CLIENT"
+        ip: "10.200.1.10"
+        port: 5060
+  scenario:
+    - step: 1
+      actor: "UE_A"
+      action: "send request"
+      protocol: "SIP"
+      type: "INVITE"
+      destination: "sut.TYPO_NODE"
+""")
+    errors = validate_testcase(tc)
+    assert any("sut.TYPO_NODE" in e for e in errors)
+
+
+def test_load_yaml_missing_str_path_raises_file_not_found(tmp_path: Path):
+    missing = str(tmp_path / "does_not_exist.yaml")
+    with pytest.raises(FileNotFoundError):
+        load_yaml_scenario(missing)
 
 

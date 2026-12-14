@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 import pytest
 import asyncio
 from ims_test.network.manager import NetworkError, NetworkManager
@@ -27,12 +43,13 @@ async def test_network_manager_alias_mode():
 
 @pytest.mark.asyncio
 async def test_socket_probe():
-    # Start a dummy listener
-    server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 15099)
-    assert await probe_socket("127.0.0.1", 15099, timeout=1.0) is True
+    # Start a dummy listener on an ephemeral port
+    server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    assert await probe_socket("127.0.0.1", port, timeout=1.0) is True
     server.close()
     await server.wait_closed()
-    assert await probe_socket("127.0.0.1", 15099, timeout=0.2) is False
+    assert await probe_socket("127.0.0.1", port, timeout=0.2) is False
 
 
 def _fake_ip(calls, fail_on=None):
@@ -152,6 +169,8 @@ def test_netns_all_loopback_touches_nothing(monkeypatch):
 @pytest.mark.parametrize("endpoints, msg", [
     ([("A", "10.200.1.10", 5060), ("B", "10.200.1.10", 5070)], "both use 10.200.1.10"),
     ([("A", "10.200.1.254", 5060)], "reserved for the bridge gateway"),
+    ([("A", "10.200.1.0", 5060)], "network or broadcast"),
+    ([("A", "10.200.1.255", 5060)], "network or broadcast"),
     ([("A", "fd00::10", 5060)], "only IPv4"),
 ])
 def test_netns_rejects_bad_layouts_before_touching_host(monkeypatch, endpoints, msg):
@@ -159,6 +178,20 @@ def test_netns_rejects_bad_layouts_before_touching_host(monkeypatch, endpoints, 
     with pytest.raises(NetworkError, match=msg):
         NetworkManager(mode="netns").provision(endpoints)
     assert calls == []
+
+
+def test_netns_disambiguates_colliding_actor_names_and_flushes_nft_table(monkeypatch):
+    calls = _record_netns(monkeypatch)
+    net_mgr = NetworkManager(mode="netns")
+    net_mgr.provision([
+        ("UE_A", "10.200.1.10", 5060),
+        ("UE-A", "10.200.1.11", 5060),
+    ])
+    assert len(set(net_mgr.namespaces.values())) == 2
+    assert net_mgr.namespaces["UE_A"] == "ims-ue-a"
+    assert net_mgr.namespaces["UE-A"] == "ims-ue-a-1"
+    nft = [c[1] for c in calls if c[0] == "nft"][0]
+    assert "flush table ip ims_test" in nft
 
 
 def test_netns_rolls_back_on_failure(monkeypatch):

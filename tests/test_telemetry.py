@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 import pytest
 from pathlib import Path
 import asyncio
@@ -129,3 +145,47 @@ def test_mermaid_marks_cli_style_responses_dashed():
         {"src": "B", "dst": "A", "msg": "DIAMETER CCR"},
     ])
     assert "A->>B: SIP INVITE" in out and "B-->>A: SIP 200" in out and "B->>A: DIAMETER CCR" in out
+
+
+@pytest.mark.asyncio
+async def test_packet_capture_stop_reaps_killed_proc_and_ignores_process_lookup(tmp_path: Path):
+    capture = PacketCapture(output_pcap=tmp_path / "c.pcap")
+    proc = MagicMock()
+    proc.returncode = None
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+    proc.wait = AsyncMock(side_effect=[asyncio.TimeoutError, -9])
+    capture.proc = proc
+
+    await capture.stop()
+    proc.kill.assert_called_once()
+    assert proc.wait.await_count == 2
+
+    proc2 = MagicMock()
+    proc2.returncode = None
+    proc2.terminate = MagicMock(side_effect=ProcessLookupError)
+    capture.proc = proc2
+    await capture.stop()
+
+
+def test_mermaid_marks_diameter_answers_dashed_and_sanitizes_syntax():
+    out = generate_mermaid_flow([
+        {"src": "SUT", "dst": "HSS", "msg": "DIAMETER UDR"},
+        {"src": "HSS", "dst": "SUT", "msg": "DIAMETER UDA"},
+        {"src": "HSS", "dst": "SUT", "msg": "DIAMETER CCA"},
+        {"src": "UE:A", "dst": "SUT;1", "msg": "SIP INVITE 200\nSDP"},
+    ])
+    assert "SUT->>HSS: DIAMETER UDR" in out
+    assert "HSS-->>SUT: DIAMETER UDA" in out
+    assert "HSS-->>SUT: DIAMETER CCA" in out
+    # "SIP INVITE 200" is a request, not a 200 response; ":" / ";" / "\n" sanitized
+    assert "UE_A->>SUT_1: SIP INVITE 200 SDP" in out
+
+
+def test_mos_score_rejects_non_positive_bpl_and_clamps_negative_inputs():
+    with pytest.raises(ValueError, match="bpl"):
+        calculate_mos_score(packet_loss_pct=5.0, jitter_ms=10.0, bpl=0.0)
+    baseline = calculate_mos_score(packet_loss_pct=0.0, jitter_ms=0.0, latency_ms=0.0)
+    neg = calculate_mos_score(packet_loss_pct=-5.0, jitter_ms=-20.0, latency_ms=-50.0)
+    assert neg["r_factor"] == baseline["r_factor"]
+    assert neg["mos"] == baseline["mos"]

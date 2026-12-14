@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """Semantic and 3GPP boundary validation for TestCase DSL."""
 from typing import List
 from .models import TestCase, SUTType
@@ -31,6 +47,7 @@ def validate_testcase(tc: TestCase, raise_on_error: bool = False) -> List[str]:
     declared_actors.add("sut")
     if tc.sut.type == SUTType.SINGLE_COMPONENT and tc.sut.component:
         declared_actors.add(tc.sut.component)
+        declared_actors.add(f"sut.{tc.sut.component}")
     elif tc.sut.type == SUTType.COMPOSITE_NODES and tc.sut.components:
         for c in tc.sut.components:
             declared_actors.add(c.name)
@@ -43,7 +60,7 @@ def validate_testcase(tc: TestCase, raise_on_error: bool = False) -> List[str]:
 
         if step.destination:
             dest = step.destination
-            if dest not in declared_actors and not dest.startswith("sut."):
+            if dest not in declared_actors:
                 errors.append(f"Step {step.step}: Destination '{dest}' is not declared in topology or SUT.")
 
     # 3. Check step order

@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """RTP Audio Quality & MOS Calculator per the ITU-T G.107 E-Model (simplified)."""
 from typing import Dict
 
@@ -16,10 +32,16 @@ def calculate_mos_score(
     and Bpl = 25.1 (G.711 with PLC, G.113 Appendix I; 4.3 without PLC).
     ponytail: random loss assumed (BurstR = 1); add burst ratio if a capture shows bursty loss.
     """
+    if bpl <= 0:
+        raise ValueError(f"bpl must be positive, got {bpl}")
+    loss = max(0.0, packet_loss_pct)
+    jitter = max(0.0, jitter_ms)
+    latency = max(0.0, latency_ms)
+
     r0 = 93.2
-    delay = latency_ms + 2.0 * jitter_ms + 10.0
+    delay = latency + 2.0 * jitter + 10.0
     id_impairment = 0.024 * delay + (0.11 * (delay - 177.3) if delay > 177.3 else 0.0)
-    ie_eff = 95.0 * packet_loss_pct / (packet_loss_pct + bpl) if packet_loss_pct > 0 else 0.0
+    ie_eff = 95.0 * loss / (loss + bpl) if loss > 0 else 0.0
 
     r_factor = max(0.0, min(100.0, r0 - id_impairment - ie_eff))
     if r_factor <= 0:

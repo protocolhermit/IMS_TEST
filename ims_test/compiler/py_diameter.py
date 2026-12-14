@@ -1,10 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """Pure-Python Async Diameter Server for Cx, Sh, Rx, Ro testing (RFC 6733 & 3GPP)."""
 import asyncio
+import ipaddress
 import logging
 import re
 import struct
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from ims_test.dsl.models import ActionType, AVPAssignment, ProtocolType, ScenarioStep, TestCase
 
 logger = logging.getLogger(__name__)
@@ -145,6 +162,7 @@ class DiameterAVP:
         flags: int = 0x40
         vid: Optional[int] = vendor_id
         avp_name: Optional[str] = None
+        avp_type: Optional[str] = None
 
         if isinstance(name_or_code, str):
             avp_name = name_or_code
@@ -153,6 +171,7 @@ class DiameterAVP:
                 code = defn["code"]
                 flags = defn["flags"]
                 vid = defn.get("vendor") or vendor_id
+                avp_type = defn.get("type")
             else:
                 if not name_or_code.isdigit():
                     raise ValueError(
@@ -161,12 +180,33 @@ class DiameterAVP:
                 code = int(name_or_code)
         else:
             code = name_or_code
+            known_name = AVP_CODE_TO_NAME.get((code, vid or 0))
+            if known_name:
+                avp_type = AVP_DEFINITIONS[known_name].get("type")
 
-        # Encode value to bytes
+        # Encode value to bytes using the AVP's dictionary type when known
         raw_data: bytes
         if isinstance(value, bytes):
             raw_data = value
-        elif isinstance(value, int):
+        elif avp_type == "Unsigned32":
+            if isinstance(value, bool):
+                raise ValueError(f"Diameter AVP {name_or_code!r} expects Unsigned32, got bool")
+            int_val = int(value)
+            if not (0 <= int_val <= 0xFFFFFFFF):
+                raise ValueError(f"Diameter AVP {name_or_code!r} value {int_val} out of range for Unsigned32")
+            raw_data = struct.pack("!I", int_val)
+        elif avp_type == "Integer32":
+            if isinstance(value, bool):
+                raise ValueError(f"Diameter AVP {name_or_code!r} expects Integer32, got bool")
+            int_val = int(value)
+            if not (-0x80000000 <= int_val <= 0x7FFFFFFF):
+                raise ValueError(f"Diameter AVP {name_or_code!r} value {int_val} out of range for Integer32")
+            raw_data = struct.pack("!i", int_val)
+        elif avp_type in ("UTF8String", "DiameterIdentity", "OctetString"):
+            raw_data = str(value).encode("utf-8")
+        elif isinstance(value, int) and not isinstance(value, bool):
+            if not (0 <= value <= 0xFFFFFFFF):
+                raise ValueError(f"Diameter AVP {name_or_code!r} value {value} out of range for Unsigned32")
             raw_data = struct.pack("!I", value)
         elif isinstance(value, str):
             raw_data = value.encode("utf-8")
@@ -201,13 +241,14 @@ class DiameterAVP:
     def serialize(self) -> bytes:
         """Serializes AVP according to RFC 6733 section 4.1 with 4-byte padding."""
         has_vendor = bool(self.flags & 0x80) and (self.vendor_id is not None and self.vendor_id > 0)
+        wire_flags = (self.flags | 0x80) if has_vendor else (self.flags & ~0x80)
         hdr_len = 12 if has_vendor else 8
         total_len = hdr_len + len(self.data)
 
         buf = bytearray()
         buf.extend(struct.pack("!I", self.code))
         length_bytes = total_len.to_bytes(3, "big")
-        buf.append(self.flags)
+        buf.append(wire_flags)
         buf.extend(length_bytes)
 
         if has_vendor:
@@ -331,6 +372,8 @@ class DiameterMessage:
         length = int.from_bytes(raw[1:4], "big")
         if length < 20 or length > MAX_DIAMETER_MSG_SIZE:
             raise ValueError(f"Diameter message length {length} out of bounds (20-{MAX_DIAMETER_MSG_SIZE})")
+        if len(raw) < length:
+            raise ValueError(f"Diameter message truncated: expected {length} bytes, got {len(raw)}")
         flags = raw[4]
         cmd_code = int.from_bytes(raw[5:8], "big")
         app_id = int.from_bytes(raw[8:12], "big")
@@ -399,58 +442,57 @@ class AsyncDiameterServer:
         # adapter talks to has exactly one ConnectPeer, so there's only ever
         # one real peer to track.
         self._writer: Optional[asyncio.StreamWriter] = None
+        self._writers: Set[asyncio.StreamWriter] = set()
         self._next_hbh = 1
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self._writers.add(writer)
         self._writer = writer
-        while self.is_running:
-            try:
-                header = await reader.readexactly(20)
-
-                version = header[0]
-                length = int.from_bytes(header[1:4], "big")
-                flags = header[4]
-                cmd_code = int.from_bytes(header[5:8], "big")
-                app_id = int.from_bytes(header[8:12], "big")
-                hbh = int.from_bytes(header[12:16], "big")
-                ete = int.from_bytes(header[16:20], "big")
-
-                if length < 20 or length > MAX_DIAMETER_MSG_SIZE:
-                    logger.warning(
-                        "Diameter message length %d out of bounds (20-%d), dropping connection",
-                        length,
-                        MAX_DIAMETER_MSG_SIZE,
-                    )
-                    break
-
-                body_len = max(0, length - 20)
-                body = b""
-                if body_len > 0:
-                    body = await reader.readexactly(body_len)
-
-                req_msg = DiameterMessage.parse(header + body)
-                self.received_messages.append(req_msg)
-
-                # Only requests get an auto-generated reply. An answer (e.g.
-                # the PNA that comes back after send_request() pushes a PNR)
-                # is a reply to something *we* sent -- responding to it too
-                # would send the peer a bogus, unsolicited extra message.
-                if req_msg.is_request:
-                    resp = self._create_response(req_msg)
-                    writer.write(resp.serialize())
-                    await writer.drain()
-
-            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
-                break
-            except Exception as e:
-                logger.debug("Error in Diameter handler: %s", e)
-                break
-
         try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
+            while self.is_running:
+                try:
+                    header = await reader.readexactly(20)
+                    length = int.from_bytes(header[1:4], "big")
+
+                    if length < 20 or length > MAX_DIAMETER_MSG_SIZE:
+                        logger.warning(
+                            "Diameter message length %d out of bounds (20-%d), dropping connection",
+                            length,
+                            MAX_DIAMETER_MSG_SIZE,
+                        )
+                        break
+
+                    body_len = max(0, length - 20)
+                    body = b""
+                    if body_len > 0:
+                        body = await reader.readexactly(body_len)
+
+                    req_msg = DiameterMessage.parse(header + body)
+                    self.received_messages.append(req_msg)
+
+                    # Only requests get an auto-generated reply. An answer (e.g.
+                    # the PNA that comes back after send_request() pushes a PNR)
+                    # is a reply to something *we* sent -- responding to it too
+                    # would send the peer a bogus, unsolicited extra message.
+                    if req_msg.is_request:
+                        resp = self._create_response(req_msg)
+                        writer.write(resp.serialize())
+                        await writer.drain()
+
+                except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+                    break
+                except Exception as e:
+                    logger.debug("Error in Diameter handler: %s", e)
+                    break
+        finally:
+            self._writers.discard(writer)
+            if self._writer is writer:
+                self._writer = next(iter(self._writers), None)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
 
     def _create_response(self, req: DiameterMessage) -> DiameterMessage:
         """Generates response based on test_case scenario or RFC defaults."""
@@ -487,10 +529,14 @@ class AsyncDiameterServer:
             # followed by inexplicable routing failures (local 3002) on the
             # next request, because the peer is already gone by then.
             # Host-IP-Address uses the Diameter "Address" format: a 2-byte
-            # AddressType (1 = IPv4) followed by the raw address octets --
-            # not a plain int/string, so it's built by hand here.
-            addr_family = struct.pack("!H", 1)  # IPv4
-            addr_octets = bytes(int(o) for o in self.host.split(".")) if self.host.count(".") == 3 else b"\x7f\x00\x00\x01"
+            # AddressType (1 = IPv4, 2 = IPv6) followed by the raw address octets.
+            try:
+                ip = ipaddress.ip_address(self.host)
+                addr_family = struct.pack("!H", 2 if ip.version == 6 else 1)
+                addr_octets = ip.packed
+            except ValueError:
+                addr_family = struct.pack("!H", 1)
+                addr_octets = b"\x7f\x00\x00\x01"
             resp.add_avp("Host-IP-Address", addr_family + addr_octets)
             resp.add_avp("Vendor-Id", 10415)
             resp.add_avp("Product-Name", "ims_test-diameter-stub")
@@ -532,10 +578,18 @@ class AsyncDiameterServer:
                     resp.add_avp(name, val)
 
         # If test case scenario is provided, match scenario steps
+        _single_default_avps = {
+            "origin-host",
+            "origin-realm",
+            "auth-application-id",
+            "cc-request-type",
+            "cc-request-number",
+        }
         matched_avps = self._match_scenario_response(req)
         if matched_avps:
             for k, v in matched_avps.items():
-                if k == "Session-Id" and resp.get_avp("Session-Id"):
+                k_lower = k.lower()
+                if k_lower == "session-id" and resp.get_avp("Session-Id"):
                     continue
                 if k == "CC-Time":
                     # The DSL's avps: is a flat Dict[str, Any] -- it can't
@@ -549,6 +603,14 @@ class AsyncDiameterServer:
                     mscc = DiameterAVP.create("Granted-Service-Unit", gsu).serialize()
                     resp.add_avp("Multiple-Services-Credit-Control", mscc)
                     continue
+                if k_lower in _single_default_avps:
+                    existing_idx = next(
+                        (i for i, a in enumerate(resp.avps) if a.name and a.name.lower() == k_lower),
+                        None,
+                    )
+                    if existing_idx is not None:
+                        resp.avps[existing_idx] = DiameterAVP.create(k, v)
+                        continue
                 resp.add_avp(k, v)
         else:
             # Default response Result-Code 2001
@@ -565,6 +627,9 @@ class AsyncDiameterServer:
         req_cmd_name = req.command_name.upper()
         answer_name = COMMAND_CODE_NAMES.get(req.cmd_code, (None, None))[1]
 
+        def _matches_cmd(step_type: str) -> bool:
+            return step_type in (answer_name, req_cmd_name) or COMMAND_CODES.get(step_type) == req.cmd_code
+
         # Each request consumes the next unconsumed matching step, so a call
         # with CCR-Initial then CCR-Terminate gets each step's own answer and
         # assertions. Once all are consumed, the last match keeps answering
@@ -580,11 +645,17 @@ class AsyncDiameterServer:
                 step_type == req_cmd_name or COMMAND_CODES.get(step_type) == req.cmd_code
             ):
                 candidates.append(idx)
-            elif step.action == ActionType.SEND_RESPONSE and step_type in (answer_name, req_cmd_name):
-                # a standalone response step with no receive step before it
+            elif step.action == ActionType.SEND_RESPONSE and _matches_cmd(step_type):
+                # a standalone response step with no matching receive step before it
                 prev = scenario[idx - 1] if idx else None
-                if not (prev and prev.protocol == ProtocolType.DIAMETER
-                        and prev.action == ActionType.RECEIVE_REQUEST):
+                prev_is_matching_recv = (
+                    prev is not None
+                    and prev.protocol == ProtocolType.DIAMETER
+                    and prev.action == ActionType.RECEIVE_REQUEST
+                    and prev.actor == step.actor
+                    and (prev.type.upper() == req_cmd_name or COMMAND_CODES.get(prev.type.upper()) == req.cmd_code)
+                )
+                if not prev_is_matching_recv:
                     candidates.append(idx)
         if not candidates:
             return None
@@ -598,7 +669,13 @@ class AsyncDiameterServer:
         if step.action == ActionType.SEND_RESPONSE:
             return step.avps or {"Result-Code": 2001}
         nxt = scenario[idx + 1] if idx + 1 < len(scenario) else None
-        if nxt and nxt.protocol == ProtocolType.DIAMETER and nxt.action == ActionType.SEND_RESPONSE:
+        if (
+            nxt
+            and nxt.protocol == ProtocolType.DIAMETER
+            and nxt.action == ActionType.SEND_RESPONSE
+            and nxt.actor == step.actor
+            and _matches_cmd(nxt.type.upper())
+        ):
             return nxt.avps or {"Result-Code": 2001}
         return {"Result-Code": 2001}
 
@@ -613,7 +690,7 @@ class AsyncDiameterServer:
         Session-Id first, Auth-Session-State, the application id AVP, and a
         Destination-Realm taken from the peer's CER when the scenario gives none.
         A flat Public-Identity is wrapped in User-Identity, as TS 29.329 requires."""
-        if not self._writer:
+        if not self._writer or self._writer.is_closing():
             return False
         code = COMMAND_CODES.get(command.upper())
         if code is None:
@@ -656,7 +733,14 @@ class AsyncDiameterServer:
     async def stop(self):
         """Stops the async Diameter TCP server."""
         self.is_running = False
+        for writer in list(self._writers):
+            try:
+                writer.close()
+            except Exception:
+                pass
         if self.server:
             self.server.close()
             await self.server.wait_closed()
             self.server = None
+        self._writers.clear()
+        self._writer = None

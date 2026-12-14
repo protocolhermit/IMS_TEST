@@ -7,7 +7,7 @@ name = "ims-test"
 version = "0.1.0"
 description = "Standalone AI-Driven 3GPP IMS/VoLTE/VoNR Emulation & Test Automation Framework"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = { text = "GPL-3.0-or-later" }
 authors = [{ name = "Protocol Hermit", email = "protocolhermit@gmail.com" }]
 classifiers = [

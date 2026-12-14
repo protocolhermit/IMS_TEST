@@ -1,12 +1,31 @@
-"""5G Service-Based Architecture (SBA) HTTP/2 Mock Server."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""5G Service-Based Architecture (SBA) REST Mock Server (HTTP/1.1 via aiohttp)."""
 from __future__ import annotations
 
-import asyncio
+from typing import Any
 from aiohttp import web
 
 
 class AsyncHTTP2MockServer:
-    """Async mock server simulating 5G SBA REST/HTTP endpoints (N5 Policy Auth & Nudm SDM)."""
+    """Async mock server simulating 5G SBA REST endpoints (N5 Policy Auth & Nudm SDM).
+
+    Note: Served over HTTP/1.1 using aiohttp.web (not wire HTTP/2 / h2c).
+    """
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8080):
         self.host = host
@@ -14,6 +33,7 @@ class AsyncHTTP2MockServer:
         self.app = web.Application()
         self.runner: web.AppRunner | None = None
         self.site: web.TCPSite | None = None
+        self.received_requests: list[dict[str, Any]] = []
         self._setup_routes()
 
     def _setup_routes(self):
@@ -25,6 +45,11 @@ class AsyncHTTP2MockServer:
             data = await request.json()
         except Exception:
             data = {}
+        self.received_requests.append({
+            "method": request.method,
+            "path": request.path,
+            "body": data,
+        })
         resp_payload = {
             "appSessionId": "sess-12345",
             "evSubsc": {"events": [{"event": "QOS_TARGET_ACHIEVED"}]},
@@ -33,6 +58,11 @@ class AsyncHTTP2MockServer:
 
     async def _handle_nudm_get(self, request: web.Request) -> web.Response:
         supi = request.match_info.get("supi", "")
+        self.received_requests.append({
+            "method": request.method,
+            "path": request.path,
+            "supi": supi,
+        })
         return web.json_response(
             {"supi": supi, "imsProfile": {"regStatus": "REGISTERED"}},
             status=200,

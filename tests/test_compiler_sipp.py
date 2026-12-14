@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """Tests for the SIPp XML scenario compiler."""
 from pathlib import Path
 import pytest
@@ -393,3 +409,115 @@ def test_not_matches_is_inverse_check():
     from ims_test.dsl.models import HeaderAssertion
     tag = _format_assertion(HeaderAssertion(header="Request-Line", not_matches="x"))[0]
     assert 'regexp="x"' in tag and 'search_in="msg"' in tag and 'check_it_inverse="true"' in tag
+
+
+def test_start_line_equals_does_not_prepend_colon():
+    import re
+    import xml.etree.ElementTree as ET
+    from ims_test.compiler.sipp import _format_assertion
+    from ims_test.dsl.models import HeaderAssertion
+
+    tag, _ = _format_assertion(
+        HeaderAssertion(header="Request-Line", equals="INVITE sip:bob@ims.test SIP/2.0"), 0
+    )
+    elem = ET.fromstring(tag)
+    assert elem.get("search_in") == "msg"
+    assert elem.get("check_it") == "true"
+    pattern = elem.get("regexp")
+    assert re.search(pattern, "INVITE sip:bob@ims.test SIP/2.0\r\nVia: SIP/2.0/UDP 1.2.3.4", re.MULTILINE)
+    assert not re.search(pattern, "INVITE sip:bob@ims.test.evil SIP/2.0\r\n", re.MULTILINE)
+
+
+def test_multi_predicate_header_assertion_emits_all_checks_with_unique_vars(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+
+    yaml_text = """
+test_case:
+  id: "TC_SIPP_MULTI_PRED"
+  title: "Multi-predicate assertion"
+  scope: "UNIT"
+  sut: {type: "SINGLE_COMPONENT", component: "MMTEL_AS"}
+  topology:
+    emulated_nodes:
+      - {name: "UAS", type: "SIP_PROXY", ip: "127.0.0.1", port: 5070}
+  scenario:
+    - step: 1
+      actor: "UAS"
+      action: "receive request"
+      protocol: "SIP"
+      type: "INVITE"
+      assertions:
+        - header: "History-Info"
+          matches: "cause=302"
+          not_matches: "privacy=history"
+        - header: "From"
+          exists: true
+"""
+    xml = compile_sipp_scenarios(load_yaml_scenario(yaml_text), tmp_path)["UAS"].read_text()
+    root = ET.fromstring(xml)
+    eregs = root.findall(".//ereg")
+    assert len(eregs) == 3
+    assert [e.get("assign_to") for e in eregs] == ["ims_test_m0", "ims_test_m1", "ims_test_m2"]
+    assert eregs[0].get("regexp") == "cause=302" and eregs[0].get("check_it") == "true"
+    assert eregs[1].get("regexp") == "privacy=history" and eregs[1].get("check_it_inverse") == "true"
+    assert eregs[2].get("header") == "From" and eregs[2].get("check_it") == "true"
+
+
+def test_request_uri_preserves_uri_params_and_handles_reversed_brackets():
+    from ims_test.compiler.sipp import _request_uri_for_step
+    from ims_test.dsl.models import ScenarioStep
+
+    step_params = ScenarioStep.model_validate({
+        "step": 1, "actor": "UE", "action": "send request", "protocol": "SIP", "type": "INVITE",
+        "headers": {"To": '"Bob" <sip:+15550001@ims.test;user=phone>;tag=abc'},
+    })
+    assert _request_uri_for_step(step_params) == "sip:+15550001@ims.test;user=phone"
+
+    step_reversed = ScenarioStep.model_validate({
+        "step": 1, "actor": "UE", "action": "send request", "protocol": "SIP", "type": "INVITE",
+        "headers": {"To": '">Bob" <sip:bob@ims.test>'},
+    })
+    assert _request_uri_for_step(step_reversed) == "sip:bob@ims.test"
+
+
+def test_compile_sipp_does_not_duplicate_via_or_max_forwards_and_escapes_xml(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+
+    yaml_text = """
+test_case:
+  id: "TC_SIPP_XML_SAFE"
+  title: "XML escaping and Via/Max-Forwards override"
+  scope: "UNIT"
+  sut: {type: "SINGLE_COMPONENT", component: "MMTEL_AS"}
+  topology:
+    emulated_nodes:
+      - {name: "CLIENT_A", type: "SIP_CLIENT", ip: "127.0.0.1", port: 5060}
+  scenario:
+    - step: 1
+      actor: "CLIENT_A"
+      action: "send request"
+      protocol: "SIP"
+      type: "INVITE"
+      headers:
+        Via: "SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK-custom"
+        Max-Forwards: "65"
+        X-Raw: "payload ]]> break"
+    - step: 2
+      actor: "CLIENT_A"
+      action: "stream audio"
+      protocol: "RTP"
+      type: "PCAP"
+      body:
+        pcap_file: 'a"b&c.pcap'
+"""
+    xml_text = compile_sipp_scenarios(load_yaml_scenario(yaml_text), tmp_path)["CLIENT_A"].read_text()
+    assert 'encoding="UTF-8"' in xml_text
+    # Must parse as valid XML despite ]]> in CDATA and quotes/& in pcap_file
+    root = ET.fromstring(xml_text)
+    send_text = root.find("./send").text
+    assert "X-Raw: payload ]]> break" in send_text
+    assert send_text.count("Max-Forwards:") == 1
+    assert "Max-Forwards: 65" in send_text
+    assert send_text.count("Via:") == 1
+    assert "branch=z9hG4bK-custom" in send_text
+    assert root.find(".//exec").get("play_pcap_audio") == 'a"b&c.pcap'

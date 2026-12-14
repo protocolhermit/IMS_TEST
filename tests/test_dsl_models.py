@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 import pytest
 from pydantic import ValidationError
 from ims_test.dsl.models import (
@@ -265,4 +281,67 @@ def test_validation_errors():
             "action": "send request",
             "protocol": "UNKNOWN_PROTO",
             "type": "INVITE",
+        })
+
+
+def test_assertion_rejects_typos_and_empty_header_assertion():
+    # Typo on AVP assertion (equals instead of expected) must not silently parse as HeaderAssertion
+    with pytest.raises(ValidationError):
+        ScenarioStep.model_validate({
+            "step": 1,
+            "actor": "HSS",
+            "action": "receive request",
+            "protocol": "DIAMETER",
+            "type": "UDR",
+            "assertions": [{"avp": "Result-Code", "equals": "2001"}],
+        })
+
+    # Typo on HeaderAssertion field name (headers instead of header)
+    with pytest.raises(ValidationError):
+        ScenarioStep.model_validate({
+            "step": 1,
+            "actor": "UE_A",
+            "action": "receive response",
+            "protocol": "SIP",
+            "type": "200",
+            "assertions": [{"headers": "From", "matches": "alice"}],
+        })
+
+    # Unknown field dict must fail
+    with pytest.raises(ValidationError):
+        ScenarioStep.model_validate({
+            "step": 1,
+            "actor": "UE_A",
+            "action": "receive response",
+            "protocol": "SIP",
+            "type": "200",
+            "assertions": [{"typo_field": "oops"}],
+        })
+
+    # HeaderAssertion without any matcher must fail
+    with pytest.raises(ValidationError):
+        HeaderAssertion(header="From")
+
+
+@pytest.mark.parametrize("bad_id", ["../escape", "sub/dir", "..", "foo\\bar", "-flag", ""])
+def test_testcase_id_rejects_path_traversal(bad_id):
+    with pytest.raises(ValidationError):
+        TestCase.model_validate({
+            "id": bad_id,
+            "title": "Bad ID",
+            "scope": "UNIT",
+            "sut": {"type": "SINGLE_COMPONENT", "component": "MMTEL_AS"},
+            "topology": {"emulated_nodes": []},
+            "scenario": [],
+        })
+
+
+@pytest.mark.parametrize("bad_name", ["../evil", "a/b", "..", "a\\b", "-actor", ""])
+def test_emulated_node_name_rejects_path_traversal(bad_name):
+    with pytest.raises(ValidationError):
+        EmulatedNode.model_validate({
+            "name": bad_name,
+            "type": "SIP_CLIENT",
+            "ip": "127.0.0.1",
+            "port": 5060,
         })

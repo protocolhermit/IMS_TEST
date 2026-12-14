@@ -1,3 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Protocol Hermit <protocolhermit@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """SIPp XML Scenario Generator and Dynamic Data Compiler."""
 from pathlib import Path
 import re
@@ -76,10 +92,11 @@ def _request_uri_for_step(step: ScenarioStep) -> str:
     for k, v in hdrs.items():
         if k.lower() == "to":
             uri = v
-            if "<" in uri and ">" in uri:
-                uri = uri[uri.index("<") + 1 : uri.index(">")]
-            uri = uri.split(";")[0].strip()
-            return uri
+            start = uri.find("<")
+            end = uri.find(">", start + 1) if start != -1 else -1
+            if start != -1 and end != -1:
+                return uri[start + 1 : end].strip()
+            return uri.split(";")[0].strip()
     return "sip:[service]@[remote_ip]:[remote_port]"
 
 
@@ -89,13 +106,15 @@ def _generate_sip_message_content(step: ScenarioStep, actor_name: str, to_tag: b
     if step.action == ActionType.SEND_REQUEST:
         request_uri = _request_uri_for_step(step)
         lines.append(f"{step.type} {request_uri} SIP/2.0")
-        lines.append("Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]")
-        lines.append("Max-Forwards: 70")
 
         # Inject custom or default headers (skip the Request-URI pseudo-header:
         # it was already consumed into the Request-Line above, not a real header)
         hdrs = {k: v for k, v in (step.headers or {}).items() if k.lower() != "request-uri"}
         hdr_keys_lower = {k.lower() for k in hdrs.keys()}
+        if "via" not in hdr_keys_lower:
+            lines.append("Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]")
+        if "max-forwards" not in hdr_keys_lower:
+            lines.append("Max-Forwards: 70")
         if "from" not in hdr_keys_lower:
             lines.append("From: <sip:sipp@[local_ip]:[local_port]>;tag=[pid]SIPpTag00[call_number]")
         if "to" not in hdr_keys_lower:
@@ -172,33 +191,44 @@ def _format_assertion(ass: Union[HeaderAssertion, AVPAssignment], index: int = 0
     # ("Variable $x is referenced 0 times" is fine, but "1 times" -- counting
     # only the assignment itself -- is fatal); a trailing <log> that reads it
     # back satisfies that check and doubles as a useful trace of what matched.
-    assign_to = f"ims_test_m{index}"
     if not (isinstance(ass, HeaderAssertion) and ass.header):
         return None
     # The start line is not a header; sipp can only see it via search_in="msg".
-    if ass.header.lower() in ("status-line", "request-line"):
+    is_start_line = ass.header.lower() in ("status-line", "request-line")
+    if is_start_line:
         where = 'search_in="msg"'
     else:
         where = f'search_in="hdr" header={_attr(ass.header)}'
-    if ass.matches:
-        regexp, check = ass.matches, 'check_it="true"'
-    elif ass.not_matches:
-        regexp, check = ass.not_matches, 'check_it_inverse="true"'
-    elif ass.equals is not None:
-        # sipp hands a hdr search the text after the header name, colon
-        # included (": value"), so a bare ^value$ could never match.
-        regexp, check = rf"^:\s*{re.escape(ass.equals)}\s*$", 'check_it="true"'
-    elif ass.exists is True:
-        regexp, check = ".*", 'check_it="true"'
+
+    checks: List[tuple] = []
+    if ass.matches is not None:
+        checks.append((ass.matches, 'check_it="true"'))
+    if ass.not_matches is not None:
+        checks.append((ass.not_matches, 'check_it_inverse="true"'))
+    if ass.equals is not None:
+        if is_start_line:
+            checks.append((rf"^{re.escape(ass.equals)}\r?$", 'check_it="true"'))
+        else:
+            # sipp hands a hdr search the text after the header name, colon
+            # included (": value"), so a bare ^value$ could never match.
+            checks.append((rf"^:\s*{re.escape(ass.equals)}\s*$", 'check_it="true"'))
+    if ass.exists is True:
+        checks.append((".*", 'check_it="true"'))
     elif ass.exists is False:
         # sipp searches '' for an absent header, and ".*" matches '' -- so the
         # inverse check must need at least one char (a present header always
         # yields ": value").
-        regexp, check = ".+", 'check_it_inverse="true"'
-    else:
+        checks.append((".+", 'check_it_inverse="true"'))
+
+    if not checks:
         return None
-    tag = f'<ereg regexp={_attr(regexp)} {where} {check} assign_to="{assign_to}"/>'
-    return [tag, f'<log message={_attr(f"{ass.header}: [${assign_to}]")}/>']
+
+    tags: List[str] = []
+    for offset, (regexp, check) in enumerate(checks):
+        assign_to = f"ims_test_m{index + offset}"
+        tags.append(f'<ereg regexp={_attr(regexp)} {where} {check} assign_to="{assign_to}"/>')
+        tags.append(f'<log message={_attr(f"{ass.header}: [${assign_to}]")}/>')
+    return tags
 
 
 def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, Path]:
@@ -213,7 +243,7 @@ def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, P
         if getattr(node.type, "value", node.type) in ("SIP_CLIENT", "SIP_PROXY")
     }
 
-    for actor in sip_actors:
+    for actor in sorted(sip_actors):
         actor_steps = [
             s
             for s in test_case.scenario
@@ -224,9 +254,9 @@ def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, P
             continue
 
         xml_lines = [
-            '<?xml version="1.0" encoding="ISO-8859-1" ?>',
+            '<?xml version="1.0" encoding="UTF-8" ?>',
             '<!DOCTYPE scenario SYSTEM "sipp.dtd">',
-            f'<scenario name="{actor}">',
+            f'<scenario name={_attr(actor)}>',
         ]
         assertion_idx = 0  # assign_to must be unique across the whole compiled scenario
         last_recv_request: Optional[str] = None
@@ -239,9 +269,10 @@ def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, P
                     and str(step.type) != "100"
                 )
                 msg = _generate_sip_message_content(step, actor, to_tag)
+                safe_msg = msg.replace("]]>", "]]]]><![CDATA[>")
                 xml_lines.append("  <send>")
                 xml_lines.append("    <![CDATA[")
-                xml_lines.append(msg)
+                xml_lines.append(safe_msg)
                 xml_lines.append("    ]]>")
                 xml_lines.append("  </send>")
 
@@ -251,18 +282,18 @@ def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, P
                 if step.assertions:
                     for ass in step.assertions:
                         tags = _format_assertion(ass, assertion_idx)
-                        assertion_idx += 1
                         if tags:
+                            assertion_idx += len(tags) // 2
                             action_tags.extend(tags)
                 if action_tags:
-                    xml_lines.append(f'  <recv response="{status_code}">')
+                    xml_lines.append(f'  <recv response={_attr(status_code)}>')
                     xml_lines.append("    <action>")
                     for tag in action_tags:
                         xml_lines.append(f"      {tag}")
                     xml_lines.append("    </action>")
                     xml_lines.append("  </recv>")
                 else:
-                    xml_lines.append(f'  <recv response="{status_code}">')
+                    xml_lines.append(f'  <recv response={_attr(status_code)}>')
                     xml_lines.append("  </recv>")
 
             elif step.action == ActionType.RECEIVE_REQUEST:
@@ -272,29 +303,29 @@ def compile_sipp_scenarios(test_case: TestCase, output_dir: Path) -> Dict[str, P
                 if step.assertions:
                     for ass in step.assertions:
                         tags = _format_assertion(ass, assertion_idx)
-                        assertion_idx += 1
                         if tags:
+                            assertion_idx += len(tags) // 2
                             action_tags.extend(tags)
                 if action_tags:
-                    xml_lines.append(f'  <recv request="{method}">')
+                    xml_lines.append(f'  <recv request={_attr(method)}>')
                     xml_lines.append("    <action>")
                     for tag in action_tags:
                         xml_lines.append(f"      {tag}")
                     xml_lines.append("    </action>")
                     xml_lines.append("  </recv>")
                 else:
-                    xml_lines.append(f'  <recv request="{method}">')
+                    xml_lines.append(f'  <recv request={_attr(method)}>')
                     xml_lines.append("  </recv>")
 
             elif step.action == ActionType.WAIT_CONDITION:
                 pause_ms = step.timeout_ms or 1000
-                xml_lines.append(f'  <pause milliseconds="{pause_ms}"/>')
+                xml_lines.append(f'  <pause milliseconds={_attr(str(pause_ms))}/>')
 
             elif step.action == ActionType.STREAM_AUDIO:
                 pcap = (step.body or {}).get("pcap_file", "audio.pcap")
                 xml_lines.append("  <nop>")
                 xml_lines.append("    <action>")
-                xml_lines.append(f'      <exec play_pcap_audio="{pcap}"/>')
+                xml_lines.append(f'      <exec play_pcap_audio={_attr(pcap)}/>')
                 xml_lines.append("    </action>")
                 xml_lines.append("  </nop>")
 
